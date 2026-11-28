@@ -1,4 +1,10 @@
 #ifdef ENABLE_DEKO3D
+#include <pthread.h>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <vector>
+#include "uam_api.h"
 #include "fast/backends/gfx_deko3d.h"
 #include "gfx_deko3d_shaders.h"
 #include "gfx_deko3d_shaders_tex.h"
@@ -581,7 +587,84 @@ bool DkLoadDksh(const char* path, dk::Shader& sh) {
     return true;
 }
 
-// Loads the precompiled .dksh pair for this shader if present; otherwise dumps its GLSL once.
+
+// ---- background uam compiler: misses are compiled off the render thread, results are loaded in DkDrainCompiled
+struct DkCompileJob { uint64_t id0, id1; std::string vs, fs, vsPath, fsPath; };
+struct DkCompileDone { uint64_t id0, id1; bool ok; std::vector<uint8_t> vs, fs; std::string log; };
+static std::mutex gJobMtx;
+static std::condition_variable gJobCv;
+static std::deque<DkCompileJob> gJobs;
+static std::deque<DkCompileDone> gDone;
+static bool gWorkerStarted = false;
+
+static bool DkLoadDkshBytes(const std::vector<uint8_t>& b, dk::Shader& sh) {
+    if (b.empty() || gShaderCursor + (uint32_t)b.size() > kShaderMemSize) {
+        return false;
+    }
+    memcpy((uint8_t*)gDk.shaderMem.getCpuAddr() + gShaderCursor, b.data(), b.size());
+    dk::ShaderMaker{ gDk.shaderMem, gShaderCursor }.initialize(sh);
+    if (!dkShaderIsValid(&sh)) {
+        return false;
+    }
+    gShaderCursor = Align256(gShaderCursor + (uint32_t)b.size());
+    return true;
+}
+
+static void DkSaveBytes(const std::string& path, const std::vector<uint8_t>& b) {
+    std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) {
+        return;
+    }
+    fwrite(b.data(), 1, b.size(), f);
+    fclose(f);
+    rename(tmp.c_str(), path.c_str());
+}
+
+static void* DkWorkerMain(void*) {
+    uam::init(true);
+    for (;;) {
+        DkCompileJob job;
+        {
+            std::unique_lock<std::mutex> l(gJobMtx);
+            gJobCv.wait(l, [] { return !gJobs.empty(); });
+            job = std::move(gJobs.front());
+            gJobs.pop_front();
+        }
+        DkCompileDone d{ job.id0, job.id1, false, {}, {}, {} };
+        uam::Result v = uam::compile(uam::Stage::Vertex, job.vs.c_str());
+        uam::Result f = v.ok ? uam::compile(uam::Stage::Fragment, job.fs.c_str()) : uam::Result{};
+        if (v.ok && f.ok) {
+            DkSaveBytes(job.vsPath, v.dksh);
+            DkSaveBytes(job.fsPath, f.dksh);
+            d.ok = true;
+            d.vs = std::move(v.dksh);
+            d.fs = std::move(f.dksh);
+        } else {
+            d.log = "vs: " + v.log + " | fs: " + f.log;
+        }
+        std::lock_guard<std::mutex> l(gJobMtx);
+        gDone.push_back(std::move(d));
+    }
+    return nullptr;
+}
+
+static void DkQueueCompile(uint64_t id0, uint64_t id1, std::string vs, std::string fs, const char* vsPath,
+                           const char* fsPath) {
+    std::lock_guard<std::mutex> l(gJobMtx);
+    if (!gWorkerStarted) {
+        gWorkerStarted = true;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 8u << 20); // Mesa's parser recurses deeply (uam_api.h)
+        pthread_t t;
+        pthread_create(&t, &a, DkWorkerMain, nullptr);
+    }
+    gJobs.push_back({ id0, id1, std::move(vs), std::move(fs), vsPath, fsPath });
+    gJobCv.notify_one();
+}
+
+// Loads the precompiled .dksh pair for this shader if present; otherwise queues a background uam compile.
 void DkPrepareExact(uint64_t id0, uint64_t id1, const CCFeatures& cc, DkShaderInfo& info) {
     if (gNoExact || info.attrOverflow || !gDk.shaderMem) {
         return;
@@ -604,9 +687,7 @@ void DkPrepareExact(uint64_t id0, uint64_t id1, const CCFeatures& cc, DkShaderIn
         return;
     }
     gShaderCursor = savedCursor;
-    if (DkFileExists(pf)) {
-        return; // already dumped, waiting for the .dksh
-    }
+    (void)pf; (void)pv;
     try {
         std::string vs = DkBuildVs(cc);
         size_t floatsFromTemplate = 4 + gUpdateFloatsTotal;
@@ -618,8 +699,7 @@ void DkPrepareExact(uint64_t id0, uint64_t id1, const CCFeatures& cc, DkShaderIn
         if (floatsFromTemplate != info.numFloats) {
             DkLogF("float count mismatch %s: template=%zu ours=%u", base, floatsFromTemplate, info.numFloats);
         }
-        DkWriteFile(pv, DkPatchGlsl(vs, true));
-        DkWriteFile(pf, DkPatchGlsl(fs, false));
+        DkQueueCompile(id0, id1, DkPatchGlsl(vs, true), DkPatchGlsl(fs, false), dv, df);
     } catch (...) {
         DkLogF("glsl build threw for %s", base);
     }
@@ -1248,9 +1328,41 @@ void DkImGuiReplay() {
 const char* GfxRenderingAPIDeko3D::GetName() { return "deko3d"; }
 int GfxRenderingAPIDeko3D::GetMaxTextureSize() { return 16384; }
 GfxClipParameters GfxRenderingAPIDeko3D::GetClipParameters() { return { true, false }; } // TODO verify
+static void DkDrainCompiled();
 void GfxRenderingAPIDeko3D::UnloadShader(ShaderProgram*) {}
-void GfxRenderingAPIDeko3D::LoadShader(ShaderProgram* prg) { gCurShader = reinterpret_cast<DkShaderInfo*>(prg); }
+void GfxRenderingAPIDeko3D::LoadShader(ShaderProgram* prg) {
+    DkDrainCompiled();
+    gCurShader = reinterpret_cast<DkShaderInfo*>(prg);
+}
 void GfxRenderingAPIDeko3D::ClearShaderCache() {}
+static void DkDrainCompiled() {
+    std::deque<DkCompileDone> local;
+    {
+        std::lock_guard<std::mutex> l(gJobMtx);
+        if (gDone.empty()) {
+            return;
+        }
+        local.swap(gDone);
+    }
+    for (auto& d : local) {
+        auto it = gShaders.find(std::make_pair(d.id0, d.id1));
+        if (it == gShaders.end()) {
+            continue;
+        }
+        if (!d.ok) {
+            DkLogF("uam compile failed %016llx_%016llx: %s", (unsigned long long)d.id0, (unsigned long long)d.id1,
+                   d.log.c_str());
+            continue;
+        }
+        uint32_t saved = gShaderCursor;
+        if (DkLoadDkshBytes(d.vs, it->second.exVsh) && DkLoadDkshBytes(d.fs, it->second.exFsh)) {
+            it->second.exact = true;
+            DkLogF("uam shader ready %016llx_%016llx", (unsigned long long)d.id0, (unsigned long long)d.id1);
+        } else {
+            gShaderCursor = saved;
+        }
+    }
+}
 ShaderProgram* GfxRenderingAPIDeko3D::CreateAndLoadNewShader(uint64_t id0, uint64_t id1) {
     CCFeatures cc;
     gfx_cc_get_features(id0, id1, &cc);
