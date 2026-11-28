@@ -86,3 +86,9 @@ if(WWHD_UAM_TEST AND NOT DEFINED NX_ROOT)
   set_target_properties(uam_dksh_test PROPERTIES CXX_STANDARD 17)
   target_link_libraries(uam_dksh_test PRIVATE uamlib)
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+  add_custom_command(TARGET uamlib POST_BUILD
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/rename_clashes.sh $<TARGET_FILE:uamlib> $ENV{DEVKITPRO}/portlibs/switch/lib/libEGL.a
+    COMMENT "uam: renaming symbols that clash with libEGL")
+endif()
