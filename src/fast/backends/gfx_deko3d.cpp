@@ -1,4 +1,5 @@
 #ifdef ENABLE_DEKO3D
+#include "ship/SwitchPerf.h"
 #include <pthread.h>
 #include <mutex>
 #include <condition_variable>
@@ -42,7 +43,7 @@ constexpr uint32_t kVtxMemSize = 0x400000;
 constexpr uint32_t kCodeMemSize = 0x10000;
 constexpr uint32_t kMaxTex = 4096;
 constexpr uint32_t kNumSamplers = 32;
-constexpr uint32_t kShaderMemSize = 0x800000; // precompiled exact shaders loaded from sdmc:/dkshaders
+constexpr uint32_t kShaderMemSize = 0x800000; // precompiled exact shaders loaded from sdmc:/switch/2ship-switch/dkshaders
 // If the image is upside down, change this to -1.0f (or back to 1.0f).
 constexpr float kFlipY = 1.0f;
 
@@ -202,7 +203,7 @@ uint32_t Align256(uint32_t v) { return (v + 255u) & ~255u; }
 
 // ---------------------------------------------------------------------------
 // Exact combiner shaders. The GLSL comes from Fast3D's own template (prism) and is
-// dumped to sdmc:/dkshaders. Compile it with uam into .dksh files in the same folder;
+// dumped to sdmc:/switch/2ship-switch/dkshaders. Compile it with uam into .dksh files in the same folder;
 // the backend loads those by shader id. Shaders without a .dksh use the generic path.
 // ---------------------------------------------------------------------------
 #define DK_RAND_NOISE "((random(vec3(floor(gl_FragCoord.xy * noise_scale), float(frame_count))) + 1.0) / 2.0)"
@@ -553,10 +554,10 @@ void DkWriteFile(const char* path, const std::string& text) {
 }
 
 bool DkLoadDksh(const char* path, dk::Shader& sh) {
-    // sdmc:/dkshaders/<name> wins (so a newer compile can override), then the copy embedded in the NRO's romfs.
+    // sdmc:/switch/2ship-switch/dkshaders/<name> wins (so a newer compile can override), then the copy embedded in the NRO's romfs.
     FILE* f = fopen(path, "rb");
     if (!f) {
-        static const char kSd[] = "sdmc:/dkshaders/";
+        static const char kSd[] = "sdmc:/switch/2ship-switch/dkshaders/";
         if (strncmp(path, kSd, sizeof(kSd) - 1) == 0) {
             char alt[192];
             snprintf(alt, sizeof(alt), "romfs:/dkshaders/%s", path + sizeof(kSd) - 1);
@@ -671,11 +672,11 @@ void DkPrepareExact(uint64_t id0, uint64_t id1, const CCFeatures& cc, DkShaderIn
     }
     static bool madeDir = false;
     if (!madeDir) {
-        mkdir("sdmc:/dkshaders", 0777);
+        mkdir("sdmc:/switch", 0777); mkdir("sdmc:/switch/2ship-switch", 0777); mkdir("sdmc:/switch/2ship-switch/dkshaders", 0777);
         madeDir = true;
     }
     char base[96];
-    snprintf(base, sizeof(base), "sdmc:/dkshaders/%016llx_%016llx", (unsigned long long)id0, (unsigned long long)id1);
+    snprintf(base, sizeof(base), "sdmc:/switch/2ship-switch/dkshaders/%016llx_%016llx", (unsigned long long)id0, (unsigned long long)id1);
     char pv[128], pf[128], dv[128], df[128];
     snprintf(pv, sizeof(pv), "%s.vert.glsl", base);
     snprintf(pf, sizeof(pf), "%s.frag.glsl", base);
@@ -1023,6 +1024,20 @@ void BeginFrame() {
             double draw = (double)gTDraw * toMs, end = (double)gTEnd * toMs;
             DkLogF("perf: %.1f fps frame=%.2fms | fenceWait=%.2f acquire=%.2f backendDraw=%.2f end=%.2f other(game+Fast3D)=%.2f | draws=%u tris=%u",
                    1000.0 / frame, frame, wait, acq, draw, end, frame - wait - acq - draw - end, gDraws, gTris);
+            {
+                double run = (double)gSwitchPerf.run * toMs, interp = (double)gSwitchPerf.interp * toMs;
+                double gui = (double)gSwitchPerf.gui * toMs;
+                double f3d = run - draw;
+                double other = frame - wait - acq - draw - end;
+                DkLogF("perf2: game~%.2f fast3d=%.2f interp=%.2f gui=%.2f (ms/frame; game~ = other - fast3d - interp - gui)",
+                       other - f3d - interp - gui, f3d, interp, gui);
+                double vtx = (double)gSwitchPerf.vtx * toMs, tri = (double)gSwitchPerf.tri * toMs;
+                double tex = (double)gSwitchPerf.tex * toMs, mtx = (double)gSwitchPerf.mtx * toMs;
+                double bk = (double)gSwitchPerf.draw * toMs;
+                DkLogF("perf3: run=%.2f vtx=%.2f tri=%.2f tex=%.2f mtx=%.2f backend=%.2f restOfRun=%.2f (ms/frame, exclusive)",
+                       run, vtx, tri, tex, mtx, bk, run - vtx - tri - tex - mtx - bk);
+                gSwitchPerf = SwitchPerfCounters{};
+            }
             gTFrame = gTWait = gTAcq = gTDraw = gTEnd = 0;
             gPerfFrames = 0;
         }
@@ -1138,7 +1153,7 @@ void DkUploadRgba(uint32_t id, const uint8_t* rgba32, uint32_t w, uint32_t h) {
 // ---------------------------------------------------------------------------
 // ImGui overlay (v9). Fast3dGui hands us ImDrawData; we copy it to CPU vectors and replay it
 // into fb 0 at EndFrame, right before submit. Shaders are the usual .dksh round trip:
-// the first run dumps imgui.vert.glsl / imgui.frag.glsl into sdmc:/dkshaders/.
+// the first run dumps imgui.vert.glsl / imgui.frag.glsl into sdmc:/switch/2ship-switch/dkshaders/.
 // ---------------------------------------------------------------------------
 struct DkImCmd {
     float x0, y0, x1, y1; // scissor in framebuffer pixels, top-left origin
@@ -1194,22 +1209,22 @@ void DkImGuiInit() {
                          .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
                          .create();
     }
-    mkdir("sdmc:/dkshaders", 0777);
+    mkdir("sdmc:/switch", 0777); mkdir("sdmc:/switch/2ship-switch", 0777); mkdir("sdmc:/switch/2ship-switch/dkshaders", 0777);
     uint32_t savedCursor = gShaderCursor;
-    if (d.shaderMem && DkLoadDksh("sdmc:/dkshaders/imgui.vert.dksh", gImVsh) &&
-        DkLoadDksh("sdmc:/dkshaders/imgui.frag.dksh", gImFsh)) {
+    if (d.shaderMem && DkLoadDksh("sdmc:/switch/2ship-switch/dkshaders/imgui.vert.dksh", gImVsh) &&
+        DkLoadDksh("sdmc:/switch/2ship-switch/dkshaders/imgui.frag.dksh", gImFsh)) {
         gImShadersOk = true;
         DkLogF("imgui shaders loaded");
         return;
     }
     gShaderCursor = savedCursor;
-    if (!DkFileExists("sdmc:/dkshaders/imgui.vert.glsl")) {
-        DkWriteFile("sdmc:/dkshaders/imgui.vert.glsl", kImVertGlsl);
+    if (!DkFileExists("sdmc:/switch/2ship-switch/dkshaders/imgui.vert.glsl")) {
+        DkWriteFile("sdmc:/switch/2ship-switch/dkshaders/imgui.vert.glsl", kImVertGlsl);
     }
-    if (!DkFileExists("sdmc:/dkshaders/imgui.frag.glsl")) {
-        DkWriteFile("sdmc:/dkshaders/imgui.frag.glsl", kImFragGlsl);
+    if (!DkFileExists("sdmc:/switch/2ship-switch/dkshaders/imgui.frag.glsl")) {
+        DkWriteFile("sdmc:/switch/2ship-switch/dkshaders/imgui.frag.glsl", kImFragGlsl);
     }
-    DkLogF("imgui shaders missing: compile sdmc:/dkshaders/imgui.{vert,frag}.glsl with uam and copy the .dksh files back");
+    DkLogF("imgui shaders missing: compile sdmc:/switch/2ship-switch/dkshaders/imgui.{vert,frag}.glsl with uam and copy the .dksh files back");
 }
 
 // Draws the data copied by GfxDeko3dImGuiRender into fb 0. Called from EndFrame.
@@ -1502,7 +1517,7 @@ void GfxRenderingAPIDeko3D::SetViewport(int x, int y, int w, int h) { gVp = { x,
 void GfxRenderingAPIDeko3D::SetScissor(int x, int y, int w, int h) { gSc = { x, y, w, h }; }
 void GfxRenderingAPIDeko3D::SetUseAlpha(bool a) { gBlend = a; }
 void GfxRenderingAPIDeko3D::DrawTriangles(float* buf, size_t len, size_t tris) {
-    DkScope perfScope(gTDraw);
+    DkScope perfScope(gTDraw); SWITCH_PERF_SCOPE(draw);
     gDraws++;
     gTris += (uint32_t)tris;
     auto& d = gDk;

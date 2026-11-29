@@ -1,3 +1,4 @@
+#include "ship/SwitchPerf.h"
 #include "fast/Fast3dWindow.h"
 
 #include "ship/Context.h"
@@ -219,13 +220,29 @@ bool Fast3dWindow::DrawAndRunGraphicsCommands(Gfx* commands, const std::unordere
     // Setup mouse state manager
     wnd->GetMouseStateManager()->StartFrame();
     // Setup of the backend frames and draw initial Window and GUI menus
+#ifdef __SWITCH__
+    const uint64_t perfT0 = SwitchPerfTick();
+#endif
     gui->StartDraw();
+#ifdef __SWITCH__
+    gSwitchPerf.gui += SwitchPerfTick() - perfT0;
+#endif
     // Setup game framebuffers to match available window space
     mInterpreter->StartFrame();
+#ifdef __SWITCH__
+    const uint64_t perfT1 = SwitchPerfTick();
+#endif
     // Execute the games gfx commands
     mInterpreter->Run(commands, mtxReplacements);
+#ifdef __SWITCH__
+    gSwitchPerf.run += SwitchPerfTick() - perfT1;
+    const uint64_t perfT2 = SwitchPerfTick();
+#endif
     // Renders the game frame buffer to the final window and finishes the GUI
     gui->EndDraw();
+#ifdef __SWITCH__
+    gSwitchPerf.gui += SwitchPerfTick() - perfT2;
+#endif
     // Finalize swap buffers
     mInterpreter->EndFrame();
 
