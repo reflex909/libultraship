@@ -282,9 +282,15 @@ bool SwitchController::IsDetachableJoyConPair(uint8_t portIndex) {
 }
 
 void SwitchController::SendRumble(uint8_t portIndex, float lowFrequencyAmplitude, float highFrequencyAmplitude) {
-    SPDLOG_INFO("SendRumble called: portIndex={}, low={}, high={}", portIndex, lowFrequencyAmplitude, highFrequencyAmplitude);
+    // skip repeated "rumble off" calls: nothing to change, and each call polls HID and sends a vibration command
+    static bool sLastWasZero[8] = {};
+    const bool isZero = (lowFrequencyAmplitude == 0.0f && highFrequencyAmplitude == 0.0f);
+    if (portIndex < 8 && isZero && sLastWasZero[portIndex]) {
+        return;
+    }
+    SPDLOG_TRACE("SendRumble called: portIndex={}, low={}, high={}", portIndex, lowFrequencyAmplitude, highFrequencyAmplitude);
     if (!EnsureInitialized(portIndex)) {
-        SPDLOG_INFO("SendRumble: EnsureInitialized failed for port {}", portIndex);
+        SPDLOG_TRACE("SendRumble: EnsureInitialized failed for port {}", portIndex);
         return;
     }
 
@@ -325,16 +331,19 @@ void SwitchController::SendRumble(uint8_t portIndex, float lowFrequencyAmplitude
         value.freq_high = 320.0f;
     }
 
-    SPDLOG_INFO("SendRumble: styleSet={:#x}, externalStyle={:#x}, isHandheld={}", styleSet, externalStyle, padIsHandheld(&controller.State));
+    SPDLOG_TRACE("SendRumble: styleSet={:#x}, externalStyle={:#x}, isHandheld={}", styleSet, externalStyle, padIsHandheld(&controller.State));
     Result sendResult = 0;
     if (externalStyle != 0) {
         sendResult = hidSendVibrationValues(controller.Handles[1], vibrationValues, 2);
-        SPDLOG_INFO("SendRumble: sent via Handles[1] (external), result={:#x}", sendResult);
+        SPDLOG_TRACE("SendRumble: sent via Handles[1] (external), result={:#x}", sendResult);
     } else if (padIsHandheld(&controller.State)) {
         sendResult = hidSendVibrationValues(controller.Handles[0], vibrationValues, 2);
-        SPDLOG_INFO("SendRumble: sent via Handles[0] (handheld), result={:#x}", sendResult);
+        SPDLOG_TRACE("SendRumble: sent via Handles[0] (handheld), result={:#x}", sendResult);
     } else {
-        SPDLOG_INFO("SendRumble: NO PATH TAKEN - neither handheld nor externalStyle set");
+        SPDLOG_TRACE("SendRumble: NO PATH TAKEN - neither handheld nor externalStyle set");
+    }
+    if (portIndex < 8) {
+        sLastWasZero[portIndex] = isZero;
     }
 }
 
