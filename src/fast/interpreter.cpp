@@ -4899,6 +4899,8 @@ static uint64_t g_opLast = 0;
 static const bool g_opTimersOn = false;
 static uint64_t g_m1, g_m2, g_m3, g_rt[4], g_rtLast = 0;
 static uint32_t g_rtCalls = 0;
+static uint64_t g_stepOuter = 0, g_stepInner = 0;
+static uint32_t g_stepCount = 0;
 struct RunScope {
     uint64_t t0;
     RunScope() { t0 = OpTick(); }
@@ -4915,9 +4917,12 @@ struct RunScope {
             if (f) {
                 fprintf(f, "Run x%u per sec: pre=%.1f loop=%.1f flush=%.1f post=%.1f ms\n", g_rtCalls,
                         g_rt[0] / 19200.0, g_rt[1] / 19200.0, g_rt[2] / 19200.0, g_rt[3] / 19200.0);
+                fprintf(f, "  steps=%u outer=%.1f inner=%.1f ms\n", g_stepCount, g_stepOuter / 19200.0,
+                        g_stepInner / 19200.0);
                 fclose(f);
             }
             memset(g_rt, 0, sizeof(g_rt));
+            g_stepOuter = 0; g_stepInner = 0; g_stepCount = 0;
             g_rtCalls = 0;
             g_rtLast = t4;
         }
@@ -4971,7 +4976,7 @@ static void gfx_step_inner() {
 }
 
 static void gfx_step() {
-    if (!g_opTimersOn) { gfx_step_inner(); return; }
+    if (!g_opTimersOn) { uint64_t a0 = OpTick(); gfx_step_inner(); g_stepInner += OpTick() - a0; g_stepCount++; return; }
     uint8_t op = (uint8_t)(g_exec_stack.currCmd()->words.w0 >> 24);
     uint64_t t0 = OpTick();
     gfx_step_inner();
@@ -5244,7 +5249,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
             }
             g_exec_stack.gfx_path.pop_back();
         }
-        gfx_step();
+        { uint64_t a1 = OpTick(); gfx_step(); g_stepOuter += OpTick() - a1; }
     }
 
     g_m2 = OpTick();
