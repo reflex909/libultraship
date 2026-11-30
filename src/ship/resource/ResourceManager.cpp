@@ -8,6 +8,10 @@
 #include "ship/utils/Utils.h"
 #include "ship/config/ConsoleVariable.h"
 #include "ship/Context.h"
+#include <atomic>
+namespace Ship {
+std::atomic<uint32_t> gResourceCacheGeneration{0};
+}
 
 namespace Ship {
 
@@ -158,6 +162,7 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
     auto file = LoadFileProcess(identifier.Path);
     if (file == nullptr && !mArchiveManager->HasFile(identifier.Path + ".meta")) {
         SPDLOG_TRACE("Failed to load resource file at path {}", identifier.Path);
+        gResourceCacheGeneration++;
         mResourceCache[identifier] = ResourceLoadError::NotFound;
         return nullptr;
     }
@@ -171,6 +176,7 @@ std::shared_ptr<IResource> ResourceManager::LoadResourceProcess(const ResourceId
 
     {
         const std::lock_guard<std::mutex> lock(mMutex);
+        gResourceCacheGeneration++;
 
         if (cachedResource != nullptr) {
             // If another thread has already loaded this resource, discard the work we already did and return from
@@ -426,6 +432,7 @@ size_t ResourceManager::UnloadResource(const ResourceIdentifier& identifier) {
     // We can only erase the resource if we have any resources for that owner.
     if (mResourceCache.contains(identifier)) {
         const std::lock_guard<std::mutex> lock(mMutex);
+        gResourceCacheGeneration++;
         mResourceCache.erase(identifier);
     }
 
@@ -438,6 +445,7 @@ size_t ResourceManager::UnloadResource(const std::string& filePath) {
 
 void ResourceManager::CacheExternalResource(const std::string& filePath, std::shared_ptr<IResource> resource) {
     const std::lock_guard<std::mutex> lock(mMutex);
+    gResourceCacheGeneration++;
     mResourceCache[{ filePath, mDefaultCacheOwner, mDefaultCacheArchive }] = resource;
 }
 
@@ -474,6 +482,7 @@ bool ResourceManager::IsAltAssetsEnabled() {
 }
 
 void ResourceManager::SetAltAssetsEnabled(bool isEnabled) {
+    gResourceCacheGeneration++;
     mAltAssetsEnabled = isEnabled;
 }
 

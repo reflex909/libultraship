@@ -1,3 +1,6 @@
+#include <atomic>
+#include <cstdint>
+namespace Ship { extern std::atomic<uint32_t> gResourceCacheGeneration; }
 #include <cstdio>
 #include <cstring>
 #define NOMINMAX
@@ -4054,27 +4057,49 @@ static inline uint64_t Tk() { uint64_t t; asm volatile("mrs %0, cntpct_el0" : "=
 static inline uint64_t Tk() { return 0; }
 #endif
 static uint64_t g_t20[3];
+struct TexCacheEntry {
+    std::shared_ptr<Fast::Texture> tex;
+    const char* name;
+};
 bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
     uintptr_t addr = (*cmd0)->words.w1;
     (*cmd0)++;
     uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (uint64_t)(*cmd0)->words.w1;
 
-    uint64_t q0 = Tk();
-    const char* fileName =
-        Ship::Context::GetRawInstance()->GetResourceManager()->GetArchiveManager()->HashToCString(hash);
-    g_t20[0] += Tk() - q0;
+    static std::unordered_map<uint64_t, TexCacheEntry> sTexCache;
+    static uint32_t sTexGen = 0xFFFFFFFFu;
+    const uint32_t curGen = ::Ship::gResourceCacheGeneration.load(std::memory_order_relaxed);
+    if (sTexGen != curGen) {
+        sTexCache.clear();
+        sTexGen = curGen;
+    }
+
     g_t20[2]++;
     uint32_t texFlags = 0;
     RawTexMetadata rawTexMetadata = {};
-
-    if (fileName == nullptr) {
-        (*cmd0)++;
-        return false;
-    }
+    const char* fileName = nullptr;
+    std::shared_ptr<Fast::Texture> texture;
 
     uint64_t q2 = Tk();
-    std::shared_ptr<Fast::Texture> texture = std::static_pointer_cast<Fast::Texture>(
-        Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(fileName));
+    auto cit = sTexCache.find(hash);
+    if (cit != sTexCache.end() && cit->second.tex != nullptr && !cit->second.tex->IsDirty()) {
+        fileName = cit->second.name;
+        texture = cit->second.tex;
+    } else {
+        uint64_t q0 = Tk();
+        fileName = Ship::Context::GetRawInstance()->GetResourceManager()->GetArchiveManager()->HashToCString(hash);
+        g_t20[0] += Tk() - q0;
+        if (fileName == nullptr) {
+            (*cmd0)++;
+            return false;
+        }
+        q2 = Tk();
+        texture = std::static_pointer_cast<Fast::Texture>(
+            Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(fileName));
+        if (texture != nullptr) {
+            sTexCache[hash] = { texture, fileName };
+        }
+    }
     g_t20[1] += Tk() - q2;
     if (texture != nullptr) {
         texFlags = texture->Flags;
