@@ -4896,6 +4896,33 @@ static inline uint64_t OpTick() { return 0; }
 static uint64_t g_opTicks[256];
 static uint32_t g_opCalls[256];
 static uint64_t g_opLast = 0;
+static const bool g_opTimersOn = false;
+static uint64_t g_m1, g_m2, g_m3, g_rt[4], g_rtLast = 0;
+static uint32_t g_rtCalls = 0;
+struct RunScope {
+    uint64_t t0;
+    RunScope() { t0 = OpTick(); }
+    ~RunScope() {
+        uint64_t t4 = OpTick();
+        g_rt[0] += g_m1 - t0;
+        g_rt[1] += g_m2 - g_m1;
+        g_rt[2] += g_m3 - g_m2;
+        g_rt[3] += t4 - g_m3;
+        g_rtCalls++;
+        if (g_rtLast == 0) g_rtLast = t4;
+        if (t4 - g_rtLast >= 19200000ull) {
+            FILE* f = fopen("sdmc:/2ship-run.log", "a");
+            if (f) {
+                fprintf(f, "Run x%u per sec: pre=%.1f loop=%.1f flush=%.1f post=%.1f ms\n", g_rtCalls,
+                        g_rt[0] / 19200.0, g_rt[1] / 19200.0, g_rt[2] / 19200.0, g_rt[3] / 19200.0);
+                fclose(f);
+            }
+            memset(g_rt, 0, sizeof(g_rt));
+            g_rtCalls = 0;
+            g_rtLast = t4;
+        }
+    }
+};
 
 static void gfx_step_inner() {
     auto& cmd = g_exec_stack.currCmd();
@@ -4944,6 +4971,7 @@ static void gfx_step_inner() {
 }
 
 static void gfx_step() {
+    if (!g_opTimersOn) { gfx_step_inner(); return; }
     uint8_t op = (uint8_t)(g_exec_stack.currCmd()->words.w0 >> 24);
     uint64_t t0 = OpTick();
     gfx_step_inner();
@@ -5179,6 +5207,7 @@ void Interpreter::RunGuiOnly() {
 }
 
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
+    RunScope runScope;
     SpReset();
 
     mGetPixelDepthPending.clear();
@@ -5195,6 +5224,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mRenderingState.viewport = {};
     mRenderingState.scissor = {};
 
+    g_m1 = OpTick();
     auto dbg = mGfxDebugger;
     g_exec_stack.start((F3DGfx*)commands);
     while (!g_exec_stack.cmd_stack.empty()) {
@@ -5217,7 +5247,9 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         gfx_step();
     }
 
+    g_m2 = OpTick();
     Flush();
+    g_m3 = OpTick();
     mGfxFrameBuffer = 0;
     currentDir = std::stack<std::string>();
 
