@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstring>
 #define NOMINMAX
 
 #include "ship/SwitchPerf.h"
@@ -4882,41 +4884,35 @@ static void gfx_set_ucode_handler(UcodeHandlers ucode) {
     }
 }
 
-static void gfx_step() {
-    auto& cmd = g_exec_stack.currCmd();
-    auto cmd0 = cmd;
-    int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
-
-#ifdef USE_GBI_TRACE
-    if (cmd->words.trace.valid &&
-        Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger("gEnableGFXTrace", 0)) {
-#define TRACE                                  \
-    "\n====================================\n" \
-    " - CMD: {:02X}\n"                         \
-    " - Path: {}:{}\n"                         \
-    " - W0: {:08X}\n"                          \
-    " - W1: {:08X}\n"                          \
-    "===================================="
-        SPDLOG_INFO(TRACE, (uint8_t)opcode, cmd->words.trace.file, cmd->words.trace.idx, cmd->words.w0, cmd->words.w1);
-    }
+#ifdef __SWITCH__
+static inline uint64_t OpTick() {
+    uint64_t t;
+    asm volatile("mrs %0, cntpct_el0" : "=r"(t));
+    return t;
+}
+#else
+static inline uint64_t OpTick() { return 0; }
 #endif
+static uint64_t g_opTicks[256];
+static uint32_t g_opCalls[256];
+static uint64_t g_opLast = 0;
+
+static void gfx_step_inner() {
+    auto& cmd = g_exec_stack.currCmd();
+    int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
 
     if (opcode == F3DEX2_G_LOAD_UCODE) {
         gfx_set_ucode_handler((UcodeHandlers)(cmd->words.w0 & 0xFFFFFF));
         ++cmd;
         return;
-        // Instead of having a handler for each ucode for switching ucode, just check for it early and return.
     }
 
     if (otrHandlers.contains(opcode)) {
-        // OTR filepath handlers expect w1 to be a valid string pointer.
-        // Guard against null or N64-segment addresses that would crash in strlen/strncmp.
         if (opcode == OTR_G_VTX_OTR_FILEPATH || opcode == OTR_G_SETTIMG_OTR_FILEPATH ||
             opcode == OTR_G_DL_OTR_FILEPATH || opcode == OTR_G_PUSHCD || opcode == OTR_G_MTX_OTR_FILEPATH) {
             uintptr_t w1 = (uintptr_t)cmd->words.w1;
             if (w1 < 0x10000
 #if UINTPTR_MAX > 0xFFFFFFFFu
-                // On 64-bit: filter kernel/sentinel addresses.
                 || w1 > 0x0000FFFFFFFFFFFFull
 #endif
             ) {
@@ -4941,10 +4937,42 @@ static void gfx_step() {
                             (uint32_t)ucode_handler_index);
         }
     } else {
-        SPDLOG_CRITICAL("Unhandled OP code: 0x{:X}, invalid ucode: {}", (uint8_t)opcode, (uint32_t)ucode_handler_index);
+        SPDLOG_CRITICAL("Unhandled OP code: 0x{:X}, invalid ucode: {}", (uint8_t)opcode,
+                        (uint32_t)ucode_handler_index);
     }
-
     ++cmd;
+}
+
+static void gfx_step() {
+    uint8_t op = (uint8_t)(g_exec_stack.currCmd()->words.w0 >> 24);
+    uint64_t t0 = OpTick();
+    gfx_step_inner();
+    uint64_t t1 = OpTick();
+    g_opTicks[op] += t1 - t0;
+    g_opCalls[op]++;
+    if (g_opLast == 0) g_opLast = t1;
+    if (t1 - g_opLast >= 19200000ull) {
+        FILE* f = fopen("sdmc:/2ship-ops.log", "a");
+        if (f) {
+            uint64_t total = 0;
+            uint32_t calls = 0;
+            for (int i = 0; i < 256; i++) { total += g_opTicks[i]; calls += g_opCalls[i]; }
+            fprintf(f, "ops: total %.1f ms, %u cmds\n", total / 19200.0, calls);
+            for (int n = 0; n < 12; n++) {
+                int best = -1;
+                for (int i = 0; i < 256; i++)
+                    if (g_opTicks[i] && (best < 0 || g_opTicks[i] > g_opTicks[best])) best = i;
+                if (best < 0) break;
+                fprintf(f, "  op %02X: %.1f ms, %u calls\n", best, g_opTicks[best] / 19200.0, g_opCalls[best]);
+                g_opTicks[best] = 0;
+                g_opCalls[best] = 0;
+            }
+            fclose(f);
+        }
+        memset(g_opTicks, 0, sizeof(g_opTicks));
+        memset(g_opCalls, 0, sizeof(g_opCalls));
+        g_opLast = t1;
+    }
 }
 
 void Interpreter::SpReset() {
