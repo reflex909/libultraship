@@ -4048,13 +4048,22 @@ bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
     return false;
 }
 
+#ifdef __SWITCH__
+static inline uint64_t Tk() { uint64_t t; asm volatile("mrs %0, cntpct_el0" : "=r"(t)); return t; }
+#else
+static inline uint64_t Tk() { return 0; }
+#endif
+static uint64_t g_t20[3];
 bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
     uintptr_t addr = (*cmd0)->words.w1;
     (*cmd0)++;
     uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (uint64_t)(*cmd0)->words.w1;
 
+    uint64_t q0 = Tk();
     const char* fileName =
         Ship::Context::GetRawInstance()->GetResourceManager()->GetArchiveManager()->HashToCString(hash);
+    g_t20[0] += Tk() - q0;
+    g_t20[2]++;
     uint32_t texFlags = 0;
     RawTexMetadata rawTexMetadata = {};
 
@@ -4063,9 +4072,10 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
         return false;
     }
 
+    uint64_t q2 = Tk();
     std::shared_ptr<Fast::Texture> texture = std::static_pointer_cast<Fast::Texture>(
-        Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(
-            Ship::Context::GetRawInstance()->GetResourceManager()->GetArchiveManager()->HashToCString(hash)));
+        Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(fileName));
+    g_t20[1] += Tk() - q2;
     if (texture != nullptr) {
         texFlags = texture->Flags;
         rawTexMetadata.width = texture->Width;
@@ -4919,10 +4929,13 @@ struct RunScope {
                         g_rt[0] / 19200.0, g_rt[1] / 19200.0, g_rt[2] / 19200.0, g_rt[3] / 19200.0);
                 fprintf(f, "  steps=%u outer=%.1f inner=%.1f ms\n", g_stepCount, g_stepOuter / 19200.0,
                         g_stepInner / 19200.0);
+                fprintf(f, "  op20: hashlookup=%.1f load=%.1f ms, %u calls\n", g_t20[0] / 19200.0,
+                        g_t20[1] / 19200.0, (unsigned)g_t20[2]);
                 fclose(f);
             }
             memset(g_rt, 0, sizeof(g_rt));
             g_stepOuter = 0; g_stepInner = 0; g_stepCount = 0;
+            memset(g_t20, 0, sizeof(g_t20));
             g_rtCalls = 0;
             g_rtLast = t4;
         }
