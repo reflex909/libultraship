@@ -3640,6 +3640,46 @@ bool gfx_vtx_handler_f3d(F3DGfx** cmd0) {
     return false;
 }
 
+// Cached raw-pointer lookups for resource-backed display lists and vertex buffers.
+// The map is dropped whenever the resource manager's cache generation changes.
+static void* GfxCachedRawByName(const char* name) {
+    static std::unordered_map<const char*, void*> sMap;
+    static uint32_t sGen = 0xFFFFFFFFu;
+    const uint32_t gen = ::Ship::gResourceCacheGeneration.load(std::memory_order_relaxed);
+    if (sGen != gen) {
+        sMap.clear();
+        sGen = gen;
+    }
+    auto it = sMap.find(name);
+    if (it != sMap.end()) {
+        return it->second;
+    }
+    void* p = Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(name);
+    if (p != nullptr) {
+        sMap.emplace(name, p);
+    }
+    return p;
+}
+
+static void* GfxCachedRawByHash(uint64_t hash) {
+    static std::unordered_map<uint64_t, void*> sMap;
+    static uint32_t sGen = 0xFFFFFFFFu;
+    const uint32_t gen = ::Ship::gResourceCacheGeneration.load(std::memory_order_relaxed);
+    if (sGen != gen) {
+        sMap.clear();
+        sGen = gen;
+    }
+    auto it = sMap.find(hash);
+    if (it != sMap.end()) {
+        return it->second;
+    }
+    void* p = Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+    if (p != nullptr) {
+        sMap.emplace(hash, p);
+    }
+    return p;
+}
+
 bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance.lock().get();
     // Offset added to the start of the vertices
@@ -3657,7 +3697,7 @@ bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
         gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), (F3DVtx*)offset);
         (*cmd0)++;
     } else {
-        F3DVtx* vtx = (F3DVtx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+        F3DVtx* vtx = (F3DVtx*)GfxCachedRawByHash(hash);
 
         if (vtx != NULL) {
             vtx = (F3DVtx*)((char*)vtx + offset);
@@ -3684,8 +3724,7 @@ bool gfx_vtx_otr_filepath_handler_custom(F3DGfx** cmd0) {
     size_t vtxCnt = cmd->words.w0;
     size_t vtxIdxOff = cmd->words.w1 >> 16;
     size_t vtxDataOff = cmd->words.w1 & 0xFFFF;
-    F3DVtx* vtx =
-        (F3DVtx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer((const char*)fileName);
+    F3DVtx* vtx = (F3DVtx*)GfxCachedRawByName((const char*)fileName);
     vtx += vtxDataOff;
 
     gfx->GfxSpVertex(vtxCnt, vtxIdxOff, vtx);
@@ -3749,7 +3788,7 @@ bool gfx_dl_otr_hash_handler_custom(F3DGfx** cmd0) {
 
         uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
-        F3DGfx* gfx = (F3DGfx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+        F3DGfx* gfx = (F3DGfx*)GfxCachedRawByHash(hash);
 
         if (gfx != 0) {
             g_exec_stack.call(cmd, gfx);
