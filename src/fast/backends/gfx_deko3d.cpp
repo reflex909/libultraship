@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <map>
+#include <set>
+#include <tuple>
 #ifdef ENABLE_DEKO3D
 #include "ship/SwitchPerf.h"
 #include <pthread.h>
@@ -1009,6 +1013,20 @@ void DkDrawFbQuad(int dst, int src, int sx0, int sy0, int sx1, int sy1, int dx0,
     }
 }
 
+// ---- depth readback: each frame copies the whole depth image into its slot's buffer.
+// GetPixelDepth reads the current slot, which was last written kFrames frames ago and
+// is complete because BeginFrame waited on its fence.
+constexpr bool kDepthTopBits = true; // depth in the top 24 bits (confirmed by logs)
+dk::UniqueMemBlock gDepthMem[kFrames];
+bool gDepthRecorded[kFrames] = {};
+uint32_t gDepthW[kFrames] = {};
+uint32_t gDepthH[kFrames] = {};
+
+static uint16_t DepthWordTo16(uint32_t w) {
+    uint32_t z24 = kDepthTopBits ? (w >> 8) : (w & 0xFFFFFFu);
+    return (uint16_t)((z24 >> 10) << 2);
+}
+
 void BeginFrame() {
     auto& d = gDk;
     {
@@ -1889,6 +1907,25 @@ void GfxRenderingAPIDeko3D::StartFrame() {
     gFrameCount++;
     BeginFrame();
 }
+static void DepthRecordCopies() {
+    auto& d = gDk;
+    const uint32_t w = d.width, h = d.height;
+    const uint32_t bytes = (w * h * 4 + 0xFFFu) & ~0xFFFu;
+    if (!gDepthMem[gFrameIdx] || gDepthW[gFrameIdx] * gDepthH[gFrameIdx] * 4 < w * h * 4) {
+        gDepthMem[gFrameIdx] = dk::MemBlockMaker{ d.device, bytes }
+                                   .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+                                   .create();
+    }
+    CmdBuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image);
+    dk::ImageView view{ d.depthImage };
+    DkImageRect rect{ 0, 0, 0, w, h, 1 };
+    DkCopyBuf dst{ gDepthMem[gFrameIdx].getGpuAddr(), 0, 0 };
+    CmdBuf().copyImageToBuffer(view, rect, dst);
+    gDepthW[gFrameIdx] = w;
+    gDepthH[gFrameIdx] = h;
+    gDepthRecorded[gFrameIdx] = true;
+}
+
 void GfxRenderingAPIDeko3D::EndFrame() {
     auto& d = gDk;
     DkScope perfScope(gTEnd);
@@ -1906,6 +1943,7 @@ void GfxRenderingAPIDeko3D::EndFrame() {
         }
     }
     DkImGuiReplay();
+    DepthRecordCopies();
     d.queue.submitCommands(CmdBuf().finishList());
     d.queue.presentImage(d.swapchain, gDkSlot);
     d.queue.signalFence(gFences[gFrameIdx], true);
@@ -2008,10 +2046,26 @@ void GfxRenderingAPIDeko3D::ResolveMSAAColorBuffer(int dst, int src) {
     }
 }
 std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
-GfxRenderingAPIDeko3D::GetPixelDepth(int, const std::set<std::pair<float, float>>& coordinates) {
+GfxRenderingAPIDeko3D::GetPixelDepth(int fb, const std::set<std::pair<float, float>>& coordinates) {
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> res;
+    const bool have = fb == 0 && gDepthRecorded[gFrameIdx] && gDepthMem[gFrameIdx];
+    const uint32_t w = gDepthW[gFrameIdx], h = gDepthH[gFrameIdx];
+    const uint32_t* px = have ? (const uint32_t*)gDepthMem[gFrameIdx].getCpuAddr() : nullptr;
     for (const auto& c : coordinates) {
-        res[c] = 0xFFFF; // TODO: read the real depth buffer
+        uint16_t v = 0xFFFF;
+        if (px && w && h) {
+            // Game coordinates are N64 space (320x240) with a bottom-left origin (BenPort.cpp inverts Y).
+            // Scale to the depth image and flip to top-left rows.
+            int x = (int)(c.first * (float)w / 320.0f);
+            int y = (int)h - 1 - (int)(c.second * (float)h / 240.0f);
+            if (x < 0) x = 0;
+            if (y < 0) y = 0;
+            if ((uint32_t)x >= w) x = (int)w - 1;
+            if ((uint32_t)y >= h) y = (int)h - 1;
+            uint32_t raw = px[(size_t)y * w + (size_t)x];
+            v = DepthWordTo16(raw);
+        }
+        res[c] = v;
     }
     return res;
 }
