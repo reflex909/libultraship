@@ -327,8 +327,8 @@ if ("${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU|Clang")
 endif()
 
 
-# Experimental deko3d renderer for Nintendo Switch
-option(USE_DEKO3D "Use the deko3d rendering backend (Switch only)" OFF)
+# deko3d renderer for Nintendo Switch (default on; guarded to Switch builds only)
+option(USE_DEKO3D "Use the deko3d rendering backend (Switch only)" ON)
 if (USE_DEKO3D AND CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
     target_compile_definitions(libultraship PRIVATE ENABLE_DEKO3D)
     target_link_libraries(libultraship PUBLIC deko3dd)
