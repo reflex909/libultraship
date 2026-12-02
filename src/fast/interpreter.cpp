@@ -4987,7 +4987,7 @@ struct RunScope {
         g_rtCalls++;
         if (g_rtLast == 0) g_rtLast = t4;
         if (t4 - g_rtLast >= 19200000ull) {
-            FILE* f = fopen("sdmc:/2ship-run.log", "a");
+            FILE* f = nullptr; // perf log off in releases
             if (f) {
                 fprintf(f, "Run x%u per sec: pre=%.1f loop=%.1f flush=%.1f post=%.1f ms\n", g_rtCalls,
                         g_rt[0] / 19200.0, g_rt[1] / 19200.0, g_rt[2] / 19200.0, g_rt[3] / 19200.0);
@@ -5062,7 +5062,7 @@ static void gfx_step() {
     g_opCalls[op]++;
     if (g_opLast == 0) g_opLast = t1;
     if (t1 - g_opLast >= 19200000ull) {
-        FILE* f = fopen("sdmc:/2ship-ops.log", "a");
+        FILE* f = nullptr; // perf log off in releases
         if (f) {
             uint64_t total = 0;
             uint32_t calls = 0;

@@ -52,7 +52,7 @@ constexpr uint32_t kShaderMemSize = 0x800000; // precompiled exact shaders loade
 constexpr float kFlipY = 1.0f;
 
 void DkLogF(const char* fmt, ...) {
-    static FILE* f = fopen("sdmc:/deko3d.log", "a");
+    static FILE* f = nullptr; // debug log off in releases
     if (!f) {
         return;
     }
