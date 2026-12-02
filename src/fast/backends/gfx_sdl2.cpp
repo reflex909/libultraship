@@ -751,8 +751,11 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
 #endif
     if (left > 0) {
 #ifndef _WIN32
-        const timespec spec = { 0, left * 100 };
-        nanosleep(&spec, nullptr);
+        const int64_t coarse = left > 10000 ? left - 10000 : 0;
+        if (coarse > 0) {
+            const timespec spec = { 0, coarse * 100 };
+            nanosleep(&spec, nullptr);
+        }
 #else
         // The accuracy of this mTimer seems to usually be within +- 1.0 ms
         LARGE_INTEGER li;
@@ -763,19 +766,26 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
     }
 
     t = qpc_to_100ns(SDL_GetPerformanceCounter());
-#ifdef _WIN32
     while (t < next) {
+#ifdef _WIN32
         YieldProcessor(); // TODO: Find a way for other compilers, OSes and architectures
+#endif
         t = qpc_to_100ns(SDL_GetPerformanceCounter());
     }
-#endif
     if (left > 0 && t - next < 10000) {
         // In case it takes some time for the application to wake up after sleep,
         // or inaccurate mTimer,
         // don't let that slow down the framerate.
         t = next;
     }
-    previous_time = t;
+    // Advance the schedule by one period from the deadline, not from the wake time.
+    // A late frame then no longer pulls every later deadline back with it.
+    const int64_t period = 10 * FRAME_INTERVAL_US_NUMERATOR / FRAME_INTERVAL_US_DENOMINATOR;
+    if (previous_time == 0 || t - previous_time > 4 * period) {
+        previous_time = t; // first frame, or far behind: resync rather than burst to catch up
+    } else {
+        previous_time = previous_time + period;
+    }
 }
 
 void GfxWindowBackendSDL2::SwapBuffersBegin() {
