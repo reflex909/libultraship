@@ -2069,7 +2069,7 @@ GfxRenderingAPIDeko3D::GetPixelDepth(int fb, const std::set<std::pair<float, flo
     }
     return res;
 }
-void* GfxRenderingAPIDeko3D::GetFramebufferTextureId(int) { return nullptr; }
+void* GfxRenderingAPIDeko3D::GetFramebufferTextureId(int fb) { return (void*)(uintptr_t)DkFbTexId(fb); }
 void GfxRenderingAPIDeko3D::SelectTextureFb(int fb) {
     gSelects++;
     if (gNoFb) {
