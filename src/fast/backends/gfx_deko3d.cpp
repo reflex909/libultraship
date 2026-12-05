@@ -52,7 +52,17 @@ constexpr uint32_t kShaderMemSize = 0x800000; // precompiled exact shaders loade
 constexpr float kFlipY = 1.0f;
 
 void DkLogF(const char* fmt, ...) {
-    static FILE* f = nullptr; // debug log off in releases
+    // Off unless the player creates an empty file switch/2ship-switch/enable-deko3d-log on the SD card.
+    static FILE* f = []() -> FILE* {
+        FILE* m = fopen("sdmc:/switch/2ship-switch/enable-deko3d-log", "r");
+        if (!m) {
+            return nullptr;
+        }
+        fclose(m);
+        remove("sdmc:/switch/2ship-switch/deko3d.prev.log");
+        rename("sdmc:/switch/2ship-switch/deko3d.log", "sdmc:/switch/2ship-switch/deko3d.prev.log");
+        return fopen("sdmc:/switch/2ship-switch/deko3d.log", "w");
+    }();
     if (!f) {
         return;
     }
@@ -120,10 +130,34 @@ struct DkTex {
     bool linear = false;
     uint32_t cms = 0;
     uint32_t cmt = 0;
+    uint32_t slot = 0; // image descriptor slot, 0 = same as the texture id
+    uint32_t memSize = 0;
 };
 std::vector<DkTex> gTexs(1);
 std::vector<uint32_t> gFreeTex;
 std::vector<dk::UniqueMemBlock> gGraves[kFrames]; // freed once that frame slot's fence has signalled
+constexpr uint32_t kSpareSlots = 128; // extra descriptor slots for textures replaced while in flight
+constexpr uint32_t kDescCount = kMaxTex + 1 + kSpareSlots;
+std::vector<uint32_t> gFreeSlots;
+std::vector<uint32_t> gPendingSlots[kFrames]; // spare slots to recycle once that frame slot's fence signals
+uint32_t gSlotFallbackWaits = 0;
+struct DkPooledBlock {
+    dk::UniqueMemBlock mem;
+    uint32_t size = 0;
+};
+std::vector<DkPooledBlock> gTexGraves[kFrames]; // retired texture blocks, per frame slot
+std::vector<DkPooledBlock> gTexPool;            // reusable blocks, free once their fence has signalled
+uint64_t gTexPoolBytes = 0;
+constexpr uint32_t kPoolMaxBlock = 0x40000;
+constexpr uint64_t kPoolMaxBytes = 4u << 20;
+inline void DkRetireTexMem(dk::UniqueMemBlock& m, uint32_t size) {
+    gTexGraves[gFrameIdx].push_back(DkPooledBlock{ std::move(m), size });
+}
+uint64_t gUploadTicks = 0;
+uint32_t gUploadCalls = 0;
+inline uint32_t DkSlotOf(uint32_t id) {
+    return (id < gTexs.size() && gTexs[id].slot) ? gTexs[id].slot : id;
+}
 std::vector<uint32_t> gPendingFree[kFrames];      // texture ids that may be reused once the fence has signalled
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1088,9 @@ void BeginFrame() {
                 double bk = (double)gSwitchPerf.draw * toMs;
                 DkLogF("perf3: run=%.2f vtx=%.2f tri=%.2f tex=%.2f mtx=%.2f backend=%.2f restOfRun=%.2f (ms/frame, exclusive)",
                        run, vtx, tri, tex, mtx, bk, run - vtx - tri - tex - mtx - bk);
+                DkLogF("perf4: texReplaces total=%u fallbackWaits=%u uploadMs=%.2f uploads=%u", gReplaceWaits, gSlotFallbackWaits, (double)gUploadTicks * toMs, gUploadCalls);
+                gUploadTicks = 0;
+                gUploadCalls = 0;
                 gSwitchPerf = SwitchPerfCounters{};
             }
             gTFrame = gTWait = gTAcq = gTDraw = gTEnd = 0;
@@ -1069,6 +1106,17 @@ void BeginFrame() {
         gFenceSet[gFrameIdx] = false;
     }
     gGraves[gFrameIdx].clear();
+    for (uint32_t sl : gPendingSlots[gFrameIdx]) {
+        gFreeSlots.push_back(sl);
+    }
+    gPendingSlots[gFrameIdx].clear();
+    for (auto& g : gTexGraves[gFrameIdx]) {
+        if (g.mem && g.size <= kPoolMaxBlock && gTexPoolBytes + g.size <= kPoolMaxBytes) {
+            gTexPoolBytes += g.size;
+            gTexPool.push_back(std::move(g));
+        }
+    }
+    gTexGraves[gFrameIdx].clear();
     for (uint32_t id : gPendingFree[gFrameIdx]) {
         gFreeTex.push_back(id);
     }
@@ -1111,7 +1159,7 @@ void BeginFrame() {
     dk::ImageView depth{ d.depthImage };
     CmdBuf().bindRenderTargets(&target, &depth);
     if (!gNoDesc) {
-        CmdBuf().bindImageDescriptorSet(d.imgDescMem.getGpuAddr(), kMaxTex + 1);
+        CmdBuf().bindImageDescriptorSet(d.imgDescMem.getGpuAddr(), kDescCount);
         CmdBuf().bindSamplerDescriptorSet(d.smpDescMem.getGpuAddr(), kNumSamplers);
     }
     CmdBuf().setViewports(0, { { 0.0f, 0.0f, (float)d.width, (float)d.height, 0.0f, 1.0f } });
@@ -1129,13 +1177,7 @@ void DkUploadRgba(uint32_t id, const uint8_t* rgba32, uint32_t w, uint32_t h) {
         return;
     }
     DkTex& t = gTexs[id];
-    if (t.mem) {
-        if (gReplaceWaits++ == 0 || gReplaceWaits == 100 || gReplaceWaits == 1000) {
-            DkLogF("texture %u replaced while in use: queue stall #%u", id, gReplaceWaits);
-        }
-        d.queue.waitIdle(); // the descriptor is rewritten below; an in-flight frame may still sample the old image
-        gGraves[gFrameIdx].push_back(std::move(t.mem));
-    }
+    uint64_t tp0 = armGetSystemTick();
     uint32_t stride = (w * 4 + 31u) & ~31u;
     dk::ImageLayout layout;
     dk::ImageLayoutMaker{ d.device }
@@ -1149,19 +1191,68 @@ void DkUploadRgba(uint32_t id, const uint8_t* rgba32, uint32_t w, uint32_t h) {
         al = 0x1000;
     }
     uint32_t msz = ((uint32_t)layout.getSize() + al - 1) & ~(al - 1);
-    t.mem = dk::MemBlockMaker{ d.device, msz }
-                .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
-                .create();
-    t.image.initialize(layout, t.mem, 0);
-    uint8_t* dst = (uint8_t*)t.mem.getCpuAddr();
+    // Create the new block first: if this fails the old texture stays untouched.
+    dk::UniqueMemBlock newMem;
+    for (size_t pi = 0; pi < gTexPool.size(); pi++) {
+        if (gTexPool[pi].size == msz) {
+            newMem = std::move(gTexPool[pi].mem);
+            gTexPoolBytes -= msz;
+            gTexPool[pi] = std::move(gTexPool.back());
+            gTexPool.pop_back();
+            break;
+        }
+    }
+    if (!newMem)
+        newMem = dk::MemBlockMaker{ d.device, msz }
+                                    .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
+                                    .create();
+    if (!newMem && !gTexPool.empty()) {
+        gTexPool.clear(); // out of memory: give the pool back and try once more
+        gTexPoolBytes = 0;
+        newMem = dk::MemBlockMaker{ d.device, msz }
+                     .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
+                     .create();
+    }
+    if (!newMem) {
+        DkLogF("texture alloc FAILED id=%u %ux%u msz=%u", id, w, h, msz);
+        return;
+    }
+    uint8_t* dst = (uint8_t*)newMem.getCpuAddr();
     for (uint32_t y = 0; y < h; y++) {
         memcpy(dst + (size_t)y * stride, rgba32 + (size_t)y * w * 4, (size_t)w * 4);
     }
+    uint32_t slot = DkSlotOf(id);
+    if (t.mem) {
+        if (gReplaceWaits++ == 0 || gReplaceWaits == 100 || gReplaceWaits == 1000) {
+            DkLogF("texture %u (%ux%u) replaced while in use: replace #%u", id, w, h, gReplaceWaits);
+        }
+        if (!gFreeSlots.empty()) {
+            // In-flight frames keep reading the old slot; this texture moves to a spare one.
+            uint32_t ns = gFreeSlots.back();
+            gFreeSlots.pop_back();
+            if (t.slot) {
+                gPendingSlots[gFrameIdx].push_back(t.slot);
+            }
+            slot = ns;
+        } else {
+            if (gSlotFallbackWaits++ == 0) {
+                DkLogF("spare descriptor slots exhausted: falling back to queue stall");
+            }
+            d.queue.waitIdle();
+        }
+        DkRetireTexMem(t.mem, t.memSize);
+    }
+    t.mem = std::move(newMem);
+    t.memSize = msz;
+    t.slot = (slot == id) ? 0 : slot;
+    t.image.initialize(layout, t.mem, 0);
     t.w = w;
     t.h = h;
     dk::ImageView view{ t.image };
     DkImageDescriptor* descs = (DkImageDescriptor*)d.imgDescMem.getCpuAddr();
-    dkImageDescriptorInitialize(&descs[id], &view, false, false);
+    dkImageDescriptorInitialize(&descs[slot], &view, false, false);
+    gUploadTicks += armGetSystemTick() - tp0;
+    gUploadCalls++;
     static uint32_t logged = 0;
     if (logged++ < 20) {
         DkLogF("texture %u uploaded %ux%u stride=%u", id, w, h, stride);
@@ -1336,7 +1427,7 @@ void DkImGuiReplay() {
                     continue;
                 }
                 if (c.tex != lastTex) {
-                    std::array<DkResHandle, 1> h = { { dkMakeTextureHandle(c.tex, kImSampler) } };
+                    std::array<DkResHandle, 1> h = { { dkMakeTextureHandle(DkSlotOf(c.tex), kImSampler) } };
                     CmdBuf().bindTextures(DkStage_Fragment, 0, h);
                     lastTex = c.tex;
                 }
@@ -1644,7 +1735,7 @@ void GfxRenderingAPIDeko3D::DrawTriangles(float* buf, size_t len, size_t tris) {
             uint32_t tid = gBoundTex[t];
             const DkTex& tx = gTexs[tid];
             uint32_t smpIdx = (tx.linear ? 16u : 0u) + (tx.cms & 3u) * 4u + (tx.cmt & 3u);
-            std::array<DkResHandle, 1> h = { { dkMakeTextureHandle(tid, smpIdx) } };
+            std::array<DkResHandle, 1> h = { { dkMakeTextureHandle(DkSlotOf(tid), smpIdx) } };
             CmdBuf().bindTextures(DkStage_Fragment, t, h);
         }
         if (anyTex) {
@@ -1729,7 +1820,7 @@ void GfxRenderingAPIDeko3D::DrawTriangles(float* buf, size_t len, size_t tris) {
         numAttribs = 3;
         const DkTex& tx = gTexs[texId];
         uint32_t sIdx = (tx.linear ? 16u : 0u) + (tx.cms & 3u) * 4u + (tx.cmt & 3u);
-        std::array<DkResHandle, 1> handles = { { dkMakeTextureHandle(texId, sIdx) } };
+        std::array<DkResHandle, 1> handles = { { dkMakeTextureHandle(DkSlotOf(texId), sIdx) } };
         CmdBuf().bindTextures(DkStage_Fragment, 0, handles);
     } else {
         attribs[1].offset = colOff * 4;
@@ -1849,7 +1940,11 @@ void GfxRenderingAPIDeko3D::Init() {
     DkLogF("Init: tex shaders tvsh=%d tfsh=%d sizes=%u/%u", (int)dkShaderIsValid(&d.tvsh), (int)dkShaderIsValid(&d.tfsh),
            (unsigned)kDkTexVsh_size, (unsigned)kDkTexFsh_size);
 
-    uint32_t imgBytes = ((kMaxTex + 1) * 32u + 0xFFFu) & ~0xFFFu;
+    uint32_t imgBytes = (kDescCount * 32u + 0xFFFu) & ~0xFFFu;
+    gFreeSlots.clear();
+    for (uint32_t sl = kDescCount; sl-- > kMaxTex + 1;) {
+        gFreeSlots.push_back(sl);
+    }
     d.imgDescMem = dk::MemBlockMaker{ d.device, imgBytes }
                        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
                        .create();
@@ -2094,7 +2189,10 @@ void GfxRenderingAPIDeko3D::DeleteTexture(uint32_t id) {
         return;
     }
     if (gTexs[id].mem) {
-        gGraves[gFrameIdx].push_back(std::move(gTexs[id].mem));
+        DkRetireTexMem(gTexs[id].mem, gTexs[id].memSize);
+    }
+    if (gTexs[id].slot) {
+        gPendingSlots[gFrameIdx].push_back(gTexs[id].slot);
     }
     gTexs[id] = DkTex();
     gPendingFree[gFrameIdx].push_back(id);
