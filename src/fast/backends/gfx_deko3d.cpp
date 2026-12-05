@@ -1061,12 +1061,23 @@ static uint16_t DepthWordTo16(uint32_t w) {
     return (uint16_t)((z24 >> 10) << 2);
 }
 
+static uint32_t gFtLe17, gFtLe25, gFtLe34, gFtGt34;
+static double gFtMax;
+
 void BeginFrame() {
     auto& d = gDk;
     {
         uint64_t now = armGetSystemTick();
         if (gLastBegin) {
             gTFrame += now - gLastBegin;
+            {
+                double fms = (double)(now - gLastBegin) * 1000.0 / (double)armGetSystemTickFreq();
+                if (fms <= 17.5) gFtLe17++;
+                else if (fms <= 25.0) gFtLe25++;
+                else if (fms <= 34.0) gFtLe34++;
+                else gFtGt34++;
+                if (fms > gFtMax) gFtMax = fms;
+            }
             gPerfFrames++;
         }
         gLastBegin = now;
@@ -1089,6 +1100,10 @@ void BeginFrame() {
                 DkLogF("perf3: run=%.2f vtx=%.2f tri=%.2f tex=%.2f mtx=%.2f backend=%.2f restOfRun=%.2f (ms/frame, exclusive)",
                        run, vtx, tri, tex, mtx, bk, run - vtx - tri - tex - mtx - bk);
                 DkLogF("perf4: texReplaces total=%u fallbackWaits=%u uploadMs=%.2f uploads=%u", gReplaceWaits, gSlotFallbackWaits, (double)gUploadTicks * toMs, gUploadCalls);
+                DkLogF("perf5: frames<=17.5ms=%u <=25ms=%u <=34ms=%u >34ms=%u max=%.1fms",
+                       gFtLe17, gFtLe25, gFtLe34, gFtGt34, gFtMax);
+                gFtLe17 = gFtLe25 = gFtLe34 = gFtGt34 = 0;
+                gFtMax = 0;
                 gUploadTicks = 0;
                 gUploadCalls = 0;
                 gSwitchPerf = SwitchPerfCounters{};
