@@ -830,6 +830,7 @@ void DkMakeFbo(int id, uint32_t w, uint32_t h, bool depth) {
     if (f.colorMem && f.w == w && f.h == h && f.hasDepth == depth) {
         return;
     }
+    DkLogF("fbo RECREATE id=%d %ux%u depth=%d (was %ux%u depth=%d)", id, w, h, (int)depth, f.w, f.h, (int)f.hasDepth);
     if (f.colorMem) {
         d.queue.waitIdle(); // fbo is being recreated: nothing in flight may still use the old one
         gGraves[gFrameIdx].push_back(std::move(f.colorMem));
@@ -850,6 +851,9 @@ void DkMakeFbo(int id, uint32_t w, uint32_t h, bool depth) {
     }
     csz = (csz + cal - 1) & ~(cal - 1);
     f.colorMem = dk::MemBlockMaker{ d.device, csz }.setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image).create();
+    if (!f.colorMem) {
+        DkLogF("fbo alloc FAILED color id=%d %ux%u csz=%u", id, w, h, csz);
+    }
     f.color.initialize(cl, f.colorMem, 0);
     if (depth) {
         dk::ImageLayout zl;
@@ -866,6 +870,9 @@ void DkMakeFbo(int id, uint32_t w, uint32_t h, bool depth) {
         zsz = (zsz + zal - 1) & ~(zal - 1);
         f.depthMem =
             dk::MemBlockMaker{ d.device, zsz }.setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image).create();
+        if (!f.depthMem) {
+            DkLogF("fbo alloc FAILED depth id=%d %ux%u zsz=%u", id, w, h, zsz);
+        }
         f.depth.initialize(zl, f.depthMem, 0);
     }
     f.w = w;
@@ -2010,6 +2017,9 @@ static void DepthRecordCopies() {
         gDepthMem[gFrameIdx] = dk::MemBlockMaker{ d.device, bytes }
                                    .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
                                    .create();
+    }
+    if (!gDepthMem[gFrameIdx]) {
+        DkLogF("depth readback alloc FAILED %ux%u bytes=%u", w, h, bytes);
     }
     CmdBuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image);
     dk::ImageView view{ d.depthImage };
