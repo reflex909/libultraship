@@ -818,6 +818,17 @@ uint32_t DkFbTexId(int fb) {
     return fb == 0 ? gScreenTex[gDkSlot % kNumFb] : gFbos[fb].texId;
 }
 
+static void DkLogMem(const char* tag) {
+    uint64_t total = 0, used = 0;
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    size_t graves = 0;
+    for (size_t i = 0; i < (size_t)kFrames; i++) graves += gGraves[i].size();
+    DkLogF("mem %s: used=%lluMB total=%lluMB free=%lluMB retiredBlocks=%zu", tag,
+           (unsigned long long)(used >> 20), (unsigned long long)(total >> 20),
+           (unsigned long long)((total - used) >> 20), graves);
+}
+
 void DkMakeFbo(int id, uint32_t w, uint32_t h, bool depth) {
     auto& d = gDk;
     if (id <= 0 || w == 0 || h == 0 || w > 4096 || h > 4096) {
@@ -831,6 +842,7 @@ void DkMakeFbo(int id, uint32_t w, uint32_t h, bool depth) {
         return;
     }
     DkLogF("fbo RECREATE id=%d %ux%u depth=%d (was %ux%u depth=%d)", id, w, h, (int)depth, f.w, f.h, (int)f.hasDepth);
+    DkLogMem("before fbo");
     if (f.colorMem) {
         d.queue.waitIdle(); // fbo is being recreated: nothing in flight may still use the old one
         gGraves[gFrameIdx].push_back(std::move(f.colorMem));
@@ -1096,6 +1108,7 @@ void BeginFrame() {
                 DkLogF("perf3: run=%.2f vtx=%.2f tri=%.2f tex=%.2f mtx=%.2f backend=%.2f restOfRun=%.2f (ms/frame, exclusive)",
                        run, vtx, tri, tex, mtx, bk, run - vtx - tri - tex - mtx - bk);
                 DkLogF("perf4: texReplaces total=%u fallbackWaits=%u uploadMs=%.2f uploads=%u", gReplaceWaits, gSlotFallbackWaits, (double)gUploadTicks * toMs, gUploadCalls);
+                DkLogMem("perf");
                 gUploadTicks = 0;
                 gUploadCalls = 0;
                 gSwitchPerf = SwitchPerfCounters{};
