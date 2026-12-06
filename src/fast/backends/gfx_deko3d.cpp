@@ -143,6 +143,8 @@ struct DkTex {
     uint32_t cmt = 0;
     uint32_t slot = 0; // image descriptor slot, 0 = same as the texture id
     uint32_t memSize = 0;
+    int32_t slab = -1;   // >= 0: storage is a range inside gSlabs[slab], not its own block
+    uint32_t slabOff = 0;
 };
 std::vector<DkTex> gTexs(1);
 std::vector<uint32_t> gFreeTex;
@@ -163,6 +165,105 @@ constexpr uint32_t kPoolMaxBlock = 0x40000;
 constexpr uint64_t kPoolMaxBytes = 4u << 20;
 inline void DkRetireTexMem(dk::UniqueMemBlock& m, uint32_t size) {
     gTexGraves[gFrameIdx].push_back(DkPooledBlock{ std::move(m), size });
+}
+// ---- texture slabs: small textures are carved out of a few large blocks so the live block count stays low.
+constexpr uint32_t kSlabSize = 16u << 20;
+constexpr uint32_t kSlabMaxTex = 1u << 20;
+constexpr uint32_t kSlabAlign = 0x1000;
+struct DkSlabRange {
+    uint32_t off, size;
+};
+struct DkSlab {
+    dk::UniqueMemBlock mem;
+    std::vector<DkSlabRange> freeList; // sorted by offset, coalesced
+    uint32_t freeBytes = 0;
+};
+std::vector<DkSlab> gSlabs;
+struct DkSlabRetired {
+    int32_t slab;
+    uint32_t off, size;
+};
+std::vector<DkSlabRetired> gSlabGraves[kFrames]; // ranges freed once that frame slot's fence has signalled
+inline bool DkSlabAlloc(uint32_t size, int32_t* outSlab, uint32_t* outOff) {
+    for (size_t i = 0; i < gSlabs.size(); i++) {
+        DkSlab& sl = gSlabs[i];
+        if (!sl.mem || sl.freeBytes < size) {
+            continue;
+        }
+        for (size_t r = 0; r < sl.freeList.size(); r++) {
+            if (sl.freeList[r].size >= size) {
+                *outSlab = (int32_t)i;
+                *outOff = sl.freeList[r].off;
+                sl.freeList[r].off += size;
+                sl.freeList[r].size -= size;
+                if (sl.freeList[r].size == 0) {
+                    sl.freeList.erase(sl.freeList.begin() + r);
+                }
+                sl.freeBytes -= size;
+                return true;
+            }
+        }
+    }
+    dk::UniqueMemBlock m = dk::MemBlockMaker{ gDk.device, kSlabSize }
+                               .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
+                               .create();
+    if (!m) {
+        return false;
+    }
+    size_t idx = gSlabs.size();
+    for (size_t i = 0; i < gSlabs.size(); i++) {
+        if (!gSlabs[i].mem) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == gSlabs.size()) {
+        gSlabs.emplace_back();
+    }
+    DkSlab& sl = gSlabs[idx];
+    sl.mem = std::move(m);
+    sl.freeList.clear();
+    sl.freeList.push_back(DkSlabRange{ size, kSlabSize - size });
+    sl.freeBytes = kSlabSize - size;
+    *outSlab = (int32_t)idx;
+    *outOff = 0;
+    return true;
+}
+inline void DkSlabFree(int32_t si, uint32_t off, uint32_t size) {
+    DkSlab& sl = gSlabs[si];
+    size_t pos = 0;
+    while (pos < sl.freeList.size() && sl.freeList[pos].off < off) {
+        pos++;
+    }
+    sl.freeList.insert(sl.freeList.begin() + pos, DkSlabRange{ off, size });
+    sl.freeBytes += size;
+    if (pos + 1 < sl.freeList.size() && sl.freeList[pos].off + sl.freeList[pos].size == sl.freeList[pos + 1].off) {
+        sl.freeList[pos].size += sl.freeList[pos + 1].size;
+        sl.freeList.erase(sl.freeList.begin() + pos + 1);
+    }
+    if (pos > 0 && sl.freeList[pos - 1].off + sl.freeList[pos - 1].size == sl.freeList[pos].off) {
+        sl.freeList[pos - 1].size += sl.freeList[pos].size;
+        sl.freeList.erase(sl.freeList.begin() + pos);
+    }
+}
+inline void DkSlabTrim() { // give back fully empty slabs beyond two spares
+    uint32_t spare = 0;
+    for (auto& sl : gSlabs) {
+        if (sl.mem && sl.freeBytes == kSlabSize && spare++ >= 2) {
+            sl.mem = dk::UniqueMemBlock();
+            sl.freeList.clear();
+            sl.freeBytes = 0;
+        }
+    }
+}
+inline void DkRetireTexStore(DkTex& t) {
+    if (t.slab >= 0) {
+        gSlabGraves[gFrameIdx].push_back(DkSlabRetired{ t.slab, t.slabOff, t.memSize });
+        t.slab = -1;
+        t.memSize = 0;
+    } else if (t.mem) {
+        DkRetireTexMem(t.mem, t.memSize);
+    }
 }
 uint64_t gUploadTicks = 0;
 uint32_t gUploadCalls = 0;
@@ -1133,6 +1234,17 @@ void BeginFrame() {
                        run, vtx, tri, tex, mtx, bk, run - vtx - tri - tex - mtx - bk);
                 DkLogF("perf4: texReplaces total=%u fallbackWaits=%u uploadMs=%.2f uploads=%u", gReplaceWaits, gSlotFallbackWaits, (double)gUploadTicks * toMs, gUploadCalls);
                 DkLogMem("perf");
+                {
+                    uint64_t sfb = 0;
+                    size_t sn = 0;
+                    for (auto& sl : gSlabs) {
+                        if (sl.mem) {
+                            sn++;
+                            sfb += sl.freeBytes;
+                        }
+                    }
+                    DkLogF("slabs: n=%zu freeMB=%llu", sn, (unsigned long long)(sfb >> 20));
+                }
                 gUploadTicks = 0;
                 gUploadCalls = 0;
                 gSwitchPerf = SwitchPerfCounters{};
@@ -1161,6 +1273,17 @@ void BeginFrame() {
         }
     }
     gTexGraves[gFrameIdx].clear();
+    {
+        bool slabFreed = false;
+        for (auto& r : gSlabGraves[gFrameIdx]) {
+            DkSlabFree(r.slab, r.off, r.size);
+            slabFreed = true;
+        }
+        gSlabGraves[gFrameIdx].clear();
+        if (slabFreed) {
+            DkSlabTrim();
+        }
+    }
     for (uint32_t id : gPendingFree[gFrameIdx]) {
         gFreeTex.push_back(id);
     }
@@ -1237,7 +1360,10 @@ void DkUploadRgba(uint32_t id, const uint8_t* rgba32, uint32_t w, uint32_t h) {
     uint32_t msz = ((uint32_t)layout.getSize() + al - 1) & ~(al - 1);
     // Create the new block first: if this fails the old texture stays untouched.
     dk::UniqueMemBlock newMem;
-    for (size_t pi = 0; pi < gTexPool.size(); pi++) {
+    int32_t newSlab = -1;
+    uint32_t newOff = 0;
+    bool inSlab = (msz <= kSlabMaxTex) && layout.getAlignment() <= kSlabAlign && DkSlabAlloc(msz, &newSlab, &newOff);
+    for (size_t pi = 0; !inSlab && pi < gTexPool.size(); pi++) {
         if (gTexPool[pi].size == msz) {
             newMem = std::move(gTexPool[pi].mem);
             gTexPoolBytes -= msz;
@@ -1246,27 +1372,27 @@ void DkUploadRgba(uint32_t id, const uint8_t* rgba32, uint32_t w, uint32_t h) {
             break;
         }
     }
-    if (!newMem)
+    if (!inSlab && !newMem)
         newMem = dk::MemBlockMaker{ d.device, msz }
                                     .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
                                     .create();
-    if (!newMem && !gTexPool.empty()) {
+    if (!inSlab && !newMem && !gTexPool.empty()) {
         gTexPool.clear(); // out of memory: give the pool back and try once more
         gTexPoolBytes = 0;
         newMem = dk::MemBlockMaker{ d.device, msz }
                      .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
                      .create();
     }
-    if (!newMem) {
+    if (!inSlab && !newMem) {
         DkLogF("texture alloc FAILED id=%u %ux%u msz=%u", id, w, h, msz);
         return;
     }
-    uint8_t* dst = (uint8_t*)newMem.getCpuAddr();
+    uint8_t* dst = inSlab ? (uint8_t*)gSlabs[newSlab].mem.getCpuAddr() + newOff : (uint8_t*)newMem.getCpuAddr();
     for (uint32_t y = 0; y < h; y++) {
         memcpy(dst + (size_t)y * stride, rgba32 + (size_t)y * w * 4, (size_t)w * 4);
     }
     uint32_t slot = DkSlotOf(id);
-    if (t.mem) {
+    if (t.mem || t.slab >= 0) {
         if (gReplaceWaits++ == 0 || gReplaceWaits == 100 || gReplaceWaits == 1000) {
             DkLogF("texture %u (%ux%u) replaced while in use: replace #%u", id, w, h, gReplaceWaits);
         }
@@ -1284,12 +1410,18 @@ void DkUploadRgba(uint32_t id, const uint8_t* rgba32, uint32_t w, uint32_t h) {
             }
             d.queue.waitIdle();
         }
-        DkRetireTexMem(t.mem, t.memSize);
+        DkRetireTexStore(t);
     }
     t.mem = std::move(newMem);
+    t.slab = newSlab;
+    t.slabOff = newOff;
     t.memSize = msz;
     t.slot = (slot == id) ? 0 : slot;
-    t.image.initialize(layout, t.mem, 0);
+    if (inSlab) {
+        t.image.initialize(layout, gSlabs[newSlab].mem, newOff);
+    } else {
+        t.image.initialize(layout, t.mem, 0);
+    }
     t.w = w;
     t.h = h;
     dk::ImageView view{ t.image };
@@ -2235,9 +2367,7 @@ void GfxRenderingAPIDeko3D::DeleteTexture(uint32_t id) {
     if (id == 0 || id >= gTexs.size()) {
         return;
     }
-    if (gTexs[id].mem) {
-        DkRetireTexMem(gTexs[id].mem, gTexs[id].memSize);
-    }
+    DkRetireTexStore(gTexs[id]);
     if (gTexs[id].slot) {
         gPendingSlots[gFrameIdx].push_back(gTexs[id].slot);
     }
