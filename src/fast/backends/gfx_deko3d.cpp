@@ -1,3 +1,4 @@
+#include <malloc.h>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -827,6 +828,9 @@ static void DkLogMem(const char* tag) {
     DkLogF("mem %s: used=%lluMB total=%lluMB free=%lluMB retiredBlocks=%zu", tag,
            (unsigned long long)(used >> 20), (unsigned long long)(total >> 20),
            (unsigned long long)((total - used) >> 20), graves);
+    struct mallinfo mi = mallinfo();
+    DkLogF("heap %s: arena=%zuMB inUse=%zuMB freeInArena=%zuMB", tag,
+           (size_t)(mi.arena >> 20), (size_t)(mi.uordblks >> 20), (size_t)(mi.fordblks >> 20));
 }
 
 void DkMakeFbo(int id, uint32_t w, uint32_t h, bool depth) {
