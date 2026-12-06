@@ -1906,6 +1906,22 @@ void GfxRenderingAPIDeko3D::Init() {
         Result rr = romfsInit(); // precompiled shaders embedded in the NRO live in romfs:/dkshaders
         DkLogF("romfsInit -> 0x%x", (unsigned)rr);
     }
+    {
+        // Experiment: give 256MB of the heap back to the system so GPU block creation has headroom.
+        const size_t kGive = 256u << 20;
+        size_t cur = (size_t)(fake_heap_end - fake_heap_start);
+        struct mallinfo mi0 = mallinfo();
+        if (cur > kGive + (1024u << 20) && (size_t)mi0.arena + (768u << 20) < cur - kGive) {
+            size_t newsz = (cur - kGive) & ~(size_t)0x1FFFFF;
+            void* haddr = nullptr;
+            Result hr = svcSetHeapSize(&haddr, newsz);
+            DkLogF("heap shrink: cur=%zuMB new=%zuMB result=0x%x", cur >> 20, newsz >> 20, (unsigned)hr);
+            if (R_SUCCEEDED(hr)) {
+                fake_heap_end = fake_heap_start + newsz;
+            }
+        }
+        DkLogMem("after shrink");
+    }
     d.device = dk::DeviceMaker{}.setCbDebug(DkDebugCb).create();
     d.queue = dk::QueueMaker{ d.device }.setFlags(DkQueueFlags_Graphics).create();
 
