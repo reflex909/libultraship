@@ -1,4 +1,5 @@
 #include <malloc.h>
+extern "C" { extern char* fake_heap_start; extern char* fake_heap_end; }
 #include <algorithm>
 #include <map>
 #include <set>
@@ -831,6 +832,15 @@ static void DkLogMem(const char* tag) {
     struct mallinfo mi = mallinfo();
     DkLogF("heap %s: arena=%zuMB inUse=%zuMB freeInArena=%zuMB", tag,
            (size_t)(mi.arena >> 20), (size_t)(mi.uordblks >> 20), (size_t)(mi.fordblks >> 20));
+    size_t probe = 0;
+    for (size_t mb : { 16, 32, 64 }) {
+        void* q = memalign(0x1000, mb << 20);
+        if (!q) break;
+        free(q);
+        probe = mb;
+    }
+    DkLogF("heap %s: ceiling=%zuMB freeChunks=%zu largestProbeOK=%zuMB", tag,
+           (size_t)((fake_heap_end - fake_heap_start) >> 20), (size_t)mi.ordblks, probe);
 }
 
 void DkMakeFbo(int id, uint32_t w, uint32_t h, bool depth) {
