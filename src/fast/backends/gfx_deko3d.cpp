@@ -1,4 +1,5 @@
 #include <malloc.h>
+#include <atomic>
 extern "C" { extern char* fake_heap_start; extern char* fake_heap_end; }
 #include <algorithm>
 #include <map>
@@ -75,8 +76,16 @@ void DkLogF(const char* fmt, ...) {
     fputc('\n', f);
     fflush(f);
 }
+std::atomic<uint32_t> gBlkLive{ 0 }, gBlkSmall{ 0 }, gBlkPeak{ 0 };
+std::atomic<uint64_t> gBlkBytes{ 0 }, gBlkPeakBytes{ 0 }, gBlkCreated{ 0 };
+void DkLogBlocks(const char* tag) {
+    DkLogF("blocks %s: live=%u small=%u liveMB=%llu peakLive=%u peakMB=%llu created=%llu", tag,
+           gBlkLive.load(), gBlkSmall.load(), (unsigned long long)(gBlkBytes.load() >> 20), gBlkPeak.load(),
+           (unsigned long long)(gBlkPeakBytes.load() >> 20), (unsigned long long)gBlkCreated.load());
+}
 void DkDebugCb(void*, const char* ctx, DkResult res, const char* msg) {
     DkLogF("deko3d: %s result=%d %s", ctx ? ctx : "?", (int)res, msg ? msg : "");
+    DkLogBlocks("at error");
 }
 struct DkState {
     dk::UniqueDevice device;
@@ -841,6 +850,7 @@ static void DkLogMem(const char* tag) {
     }
     DkLogF("heap %s: ceiling=%zuMB freeChunks=%zu largestProbeOK=%zuMB", tag,
            (size_t)((fake_heap_end - fake_heap_start) >> 20), (size_t)mi.ordblks, probe);
+    DkLogBlocks(tag);
 }
 
 void DkMakeFbo(int id, uint32_t w, uint32_t h, bool depth) {
@@ -2433,3 +2443,30 @@ extern "C" {
 }
 }
 #endif // ENABLE_DEKO3D
+
+extern "C" {
+DkMemBlock __real_dkMemBlockCreate(const DkMemBlockMaker* maker);
+void __real_dkMemBlockDestroy(DkMemBlock obj);
+DkMemBlock __wrap_dkMemBlockCreate(const DkMemBlockMaker* maker) {
+    uint32_t sz = maker ? maker->size : 0;
+    DkMemBlock b = __real_dkMemBlockCreate(maker);
+    if (b) {
+        uint32_t live = ++Fast::gBlkLive;
+        uint64_t bytes = (Fast::gBlkBytes += sz);
+        Fast::gBlkCreated++;
+        if (sz <= 0x10000) Fast::gBlkSmall++;
+        if (live > Fast::gBlkPeak) Fast::gBlkPeak = live;
+        if (bytes > Fast::gBlkPeakBytes) Fast::gBlkPeakBytes = bytes;
+    }
+    return b;
+}
+void __wrap_dkMemBlockDestroy(DkMemBlock obj) {
+    if (obj) {
+        uint32_t sz = dkMemBlockGetSize(obj);
+        Fast::gBlkLive--;
+        Fast::gBlkBytes -= sz;
+        if (sz <= 0x10000) Fast::gBlkSmall--;
+    }
+    __real_dkMemBlockDestroy(obj);
+}
+}
