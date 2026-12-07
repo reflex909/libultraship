@@ -2290,9 +2290,17 @@ void GfxRenderingAPIDeko3D::ClearFramebuffer(bool c, bool dp) {
 // Set to true if the photo comes out upside down.
 static constexpr bool kPhotoFlipY = false;
 void GfxRenderingAPIDeko3D::ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height, uint16_t* out) {
-    static dk::UniqueMemBlock mem;
-    static uint32_t cap = 0;
-    static uint32_t calls = 0;
+    constexpr uint32_t kN = 3;
+    struct Slot {
+        dk::UniqueMemBlock mem;
+        uint32_t cap = 0;
+        dk::Fence fence;
+        uint32_t fw = 0, fh = 0;
+    };
+    static Slot slots[kN];
+    static uint32_t head = 0, tail = 0, count = 0;
+    static std::vector<uint16_t> cache;
+    static uint32_t calls = 0, late = 0;
     auto& d = gDk;
     if (!out || fbId <= 0 || (size_t)fbId >= gFbos.size() || !gFbos[fbId].inited) {
         DkLogF("readfb: skipped id=%d (screen, unknown or uninitialised)", fbId);
@@ -2305,43 +2313,81 @@ void GfxRenderingAPIDeko3D::ReadFramebufferToCPU(int fbId, uint32_t width, uint3
             return;
         }
     }
-    const uint32_t bytes = (f.w * f.h * 4 + 0xFFFu) & ~0xFFFu;
-    if (!mem || cap < bytes) {
-        d.queue.waitIdle();
-        mem = dk::MemBlockMaker{ d.device, bytes }
-                  .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
-                  .create();
-        cap = mem ? bytes : 0;
-    }
-    if (!mem) {
-        DkLogF("readfb alloc FAILED %ux%u bytes=%u", f.w, f.h, bytes);
-        return;
-    }
     const uint64_t t0 = armGetSystemTick();
-    CmdBuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image);
-    dk::ImageView view{ f.color };
-    DkImageRect rect{ 0, 0, 0, f.w, f.h, 1 };
-    DkCopyBuf dst{ mem.getGpuAddr(), 0, 0 };
-    CmdBuf().copyImageToBuffer(view, rect, dst);
-    d.queue.submitCommands(CmdBuf().finishList());
-    d.queue.waitIdle();
-    const uint32_t w = width < f.w ? width : f.w;
-    const uint32_t h = height < f.h ? height : f.h;
-    const uint8_t* src = (const uint8_t*)mem.getCpuAddr();
-    for (uint32_t y = 0; y < h; y++) {
-        const uint32_t sy = kPhotoFlipY ? (f.h - 1 - y) : y;
-        const uint8_t* row = src + (size_t)sy * f.w * 4;
-        for (uint32_t x = 0; x < w; x++) {
-            const uint8_t r = (row[x * 4 + 0] >> 3) & 0x1F;
-            const uint8_t g = (row[x * 4 + 1] >> 3) & 0x1F;
-            const uint8_t b = (row[x * 4 + 2] >> 3) & 0x1F;
-            const uint8_t a = row[x * 4 + 3] ? 1 : 0;
-            out[(size_t)y * width + x] = (uint16_t)((r << 11) | (g << 6) | (b << 1) | a);
+
+    // 1. Collect finished copies. Only the newest one is converted.
+    static std::vector<uint8_t> stage;
+    int newest = -1;
+    while (count) {
+        Slot& o = slots[tail];
+        if (o.fence.wait(0) != DkResult_Success) {
+            late++;
+            break;
+        }
+        newest = (int)tail;
+        tail = (tail + 1) % kN;
+        count--;
+    }
+    if (newest >= 0) {
+        Slot& o = slots[newest];
+        const uint32_t w = width < o.fw ? width : o.fw;
+        const uint32_t h = height < o.fh ? height : o.fh;
+        const size_t n = (size_t)o.fw * o.fh * 4;
+        stage.resize(n);
+        memcpy(stage.data(), o.mem.getCpuAddr(), n);
+        cache.assign((size_t)width * height, 0);
+        const uint32_t* src = (const uint32_t*)stage.data();
+        for (uint32_t y = 0; y < h; y++) {
+            const uint32_t sy = kPhotoFlipY ? (o.fh - 1 - y) : y;
+            const uint32_t* row = src + (size_t)sy * o.fw;
+            for (uint32_t x = 0; x < w; x++) {
+                const uint32_t p = row[x];
+                const uint32_t r = (p >> 3) & 0x1F;
+                const uint32_t g = (p >> 11) & 0x1F;
+                const uint32_t b = (p >> 19) & 0x1F;
+                const uint32_t a = (p >> 24) ? 1u : 0u;
+                cache[(size_t)y * width + x] = (uint16_t)((r << 11) | (g << 6) | (b << 1) | a);
+            }
         }
     }
+
+    // 2. Start a new copy into a free slot. Never wait for it.
+    if (count < kN) {
+        Slot& s = slots[head];
+        const uint32_t bytes = (f.w * f.h * 4 + 0xFFFu) & ~0xFFFu;
+        if (!s.mem || s.cap < bytes) {
+            s.mem = dk::MemBlockMaker{ d.device, bytes }
+                        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+                        .create();
+            s.cap = s.mem ? bytes : 0;
+        }
+        if (!s.mem) {
+            DkLogF("readfb alloc FAILED %ux%u bytes=%u", f.w, f.h, bytes);
+        } else {
+            CmdBuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image);
+            dk::ImageView view{ f.color };
+            DkImageRect rect{ 0, 0, 0, f.w, f.h, 1 };
+            DkCopyBuf dst{ s.mem.getGpuAddr(), 0, 0 };
+            CmdBuf().copyImageToBuffer(view, rect, dst);
+            d.queue.submitCommands(CmdBuf().finishList());
+            d.queue.signalFence(s.fence, true);
+            s.fw = f.w;
+            s.fh = f.h;
+            head = (head + 1) % kN;
+            count++;
+        }
+    }
+
+    // 3. Return the newest finished image (zeros until the first copy lands).
+    if (cache.size() == (size_t)width * height) {
+        memcpy(out, cache.data(), cache.size() * sizeof(uint16_t));
+    } else {
+        memset(out, 0, (size_t)width * height * sizeof(uint16_t));
+    }
     if (calls < 20 || calls % 120 == 0) {
-        DkLogF("readfb #%u id=%d req=%ux%u fb=%ux%u ms=%.2f", calls, fbId, width, height, f.w, f.h,
-               (double)(armGetSystemTick() - t0) * 1000.0 / (double)armGetSystemTickFreq());
+        DkLogF("readfb #%u id=%d req=%ux%u fb=%ux%u ms=%.2f pending=%u late=%u", calls, fbId, width, height,
+               f.w, f.h, (double)(armGetSystemTick() - t0) * 1000.0 / (double)armGetSystemTickFreq(), count,
+               late);
     }
     calls++;
 }
