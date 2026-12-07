@@ -2287,7 +2287,64 @@ void GfxRenderingAPIDeko3D::ClearFramebuffer(bool c, bool dp) {
         gFbos[gCurFb].dirty = true;
     }
 }
-void GfxRenderingAPIDeko3D::ReadFramebufferToCPU(int, uint32_t, uint32_t, uint16_t*) {}
+// Set to true if the photo comes out upside down.
+static constexpr bool kPhotoFlipY = false;
+void GfxRenderingAPIDeko3D::ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height, uint16_t* out) {
+    static dk::UniqueMemBlock mem;
+    static uint32_t cap = 0;
+    static uint32_t calls = 0;
+    auto& d = gDk;
+    if (!out || fbId <= 0 || (size_t)fbId >= gFbos.size() || !gFbos[fbId].inited) {
+        DkLogF("readfb: skipped id=%d (screen, unknown or uninitialised)", fbId);
+        return;
+    }
+    DkFbo& f = gFbos[fbId];
+    if (!gFrameOpen) {
+        BeginFrame();
+        if (!gFrameOpen) {
+            return;
+        }
+    }
+    const uint32_t bytes = (f.w * f.h * 4 + 0xFFFu) & ~0xFFFu;
+    if (!mem || cap < bytes) {
+        d.queue.waitIdle();
+        mem = dk::MemBlockMaker{ d.device, bytes }
+                  .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+                  .create();
+        cap = mem ? bytes : 0;
+    }
+    if (!mem) {
+        DkLogF("readfb alloc FAILED %ux%u bytes=%u", f.w, f.h, bytes);
+        return;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    CmdBuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image);
+    dk::ImageView view{ f.color };
+    DkImageRect rect{ 0, 0, 0, f.w, f.h, 1 };
+    DkCopyBuf dst{ mem.getGpuAddr(), 0, 0 };
+    CmdBuf().copyImageToBuffer(view, rect, dst);
+    d.queue.submitCommands(CmdBuf().finishList());
+    d.queue.waitIdle();
+    const uint32_t w = width < f.w ? width : f.w;
+    const uint32_t h = height < f.h ? height : f.h;
+    const uint8_t* src = (const uint8_t*)mem.getCpuAddr();
+    for (uint32_t y = 0; y < h; y++) {
+        const uint32_t sy = kPhotoFlipY ? (f.h - 1 - y) : y;
+        const uint8_t* row = src + (size_t)sy * f.w * 4;
+        for (uint32_t x = 0; x < w; x++) {
+            const uint8_t r = (row[x * 4 + 0] >> 3) & 0x1F;
+            const uint8_t g = (row[x * 4 + 1] >> 3) & 0x1F;
+            const uint8_t b = (row[x * 4 + 2] >> 3) & 0x1F;
+            const uint8_t a = row[x * 4 + 3] ? 1 : 0;
+            out[(size_t)y * width + x] = (uint16_t)((r << 11) | (g << 6) | (b << 1) | a);
+        }
+    }
+    if (calls < 20 || calls % 120 == 0) {
+        DkLogF("readfb #%u id=%d req=%ux%u fb=%ux%u ms=%.2f", calls, fbId, width, height, f.w, f.h,
+               (double)(armGetSystemTick() - t0) * 1000.0 / (double)armGetSystemTickFreq());
+    }
+    calls++;
+}
 void GfxRenderingAPIDeko3D::ResolveMSAAColorBuffer(int dst, int src) {
     gResolves++;
     if (DkFirst(5, ((uint64_t)(uint32_t)dst << 32) ^ (uint64_t)(uint32_t)src)) {
