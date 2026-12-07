@@ -1224,7 +1224,7 @@ void BeginFrame() {
                 DkLogF("perf3: run=%.2f vtx=%.2f tri=%.2f tex=%.2f mtx=%.2f backend=%.2f restOfRun=%.2f (ms/frame, exclusive)",
                        run, vtx, tri, tex, mtx, bk, run - vtx - tri - tex - mtx - bk);
                 DkLogF("perf4: texReplaces total=%u fallbackWaits=%u uploadMs=%.2f uploads=%u", gReplaceWaits, gSlotFallbackWaits, (double)gUploadTicks * toMs, gUploadCalls);
-                DkLogMem("perf");
+                DkLogBlocks("perf");
                 {
                     uint64_t sfb = 0;
                     size_t sn = 0;
