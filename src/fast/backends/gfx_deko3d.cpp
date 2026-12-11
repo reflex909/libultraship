@@ -2548,18 +2548,37 @@ void GfxDeko3dImGuiNewFrame() {
     io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickUp, ly > 0.1f, ly > 0.0f ? ly : 0.0f);
     io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown, ly < -0.1f, ly < 0.0f ? -ly : 0.0f);
 
-    // Touch screen -> left mouse button.
-    static bool touching = false;
+    // Touch screen -> left mouse button. Hover first, press one frame later, and keep the press for at
+    // least 3 frames so press-on-click widgets (tabs) see a settled hover and a long enough click.
+    static int touchState = 0; // 0 idle, 1 hover sent, 2 pressed
+    static int touchHeld = 0;
+    static float touchX = 0.0f, touchY = 0.0f;
     HidTouchScreenState ts = {};
     size_t n = hidGetTouchScreenStates(&ts, 1);
-    if (n > 0 && ts.count > 0) {
-        io.AddMousePosEvent((float)ts.touches[0].x, (float)ts.touches[0].y);
+    const bool touchDown = n > 0 && ts.count > 0;
+    if (touchDown) {
+        touchX = (float)ts.touches[0].x;
+        touchY = (float)ts.touches[0].y;
+    }
+    if (touchState == 0) {
+        if (touchDown) {
+            io.AddMousePosEvent(touchX, touchY);
+            touchState = 1;
+        }
+    } else if (touchState == 1) {
+        io.AddMousePosEvent(touchX, touchY);
         io.AddMouseButtonEvent(0, true);
-        touching = true;
-    } else if (touching) {
-        io.AddMouseButtonEvent(0, false);
-        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
-        touching = false;
+        touchState = 2;
+        touchHeld = 0;
+    } else {
+        touchHeld++;
+        if (touchDown) {
+            io.AddMousePosEvent(touchX, touchY);
+        } else if (touchHeld >= 3) {
+            io.AddMouseButtonEvent(0, false);
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+            touchState = 0;
+        }
     }
 }
 
