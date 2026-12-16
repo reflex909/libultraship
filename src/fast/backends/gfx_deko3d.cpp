@@ -149,7 +149,7 @@ struct DkTex {
 std::vector<DkTex> gTexs(1);
 std::vector<uint32_t> gFreeTex;
 std::vector<dk::UniqueMemBlock> gGraves[kFrames]; // freed once that frame slot's fence has signalled
-constexpr uint32_t kSpareSlots = 128; // extra descriptor slots for textures replaced while in flight
+constexpr uint32_t kSpareSlots = 1024; // extra descriptor slots for textures replaced while in flight
 constexpr uint32_t kDescCount = kMaxTex + 1 + kSpareSlots;
 std::vector<uint32_t> gFreeSlots;
 std::vector<uint32_t> gPendingSlots[kFrames]; // spare slots to recycle once that frame slot's fence signals
