@@ -466,6 +466,14 @@ std::shared_ptr<Ship::IResource> Interpreter::ResolveResourceCached(const char* 
     if (!mResolvedResourceCacheEnabled) {
         return Ship::Context::GetRawInstance()->GetResourceManager()->LoadResourceProcess(path);
     }
+    // Drop the memo whenever the resource cache generation changes (a load, unload or alt-assets toggle), so a freed
+    // path string whose address gets reused can never produce a stale hit.
+    static uint32_t sMemoGen = 0xFFFFFFFFu;
+    const uint32_t memoGen = ::Ship::gResourceCacheGeneration.load(std::memory_order_relaxed);
+    if (sMemoGen != memoGen) {
+        mResolvedResourceCache.clear();
+        sMemoGen = memoGen;
+    }
     auto it = mResolvedResourceCache.find(path);
     if (it != mResolvedResourceCache.end()) {
         return it->second;
@@ -3731,11 +3739,49 @@ bool gfx_vtx_otr_filepath_handler_custom(F3DGfx** cmd0) {
     return false;
 }
 
+struct GfxStrHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+struct GfxStrEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const {
+        return a == b;
+    }
+};
+
+// Display list lookups by path ran a full resource manager lookup (mutex plus path hash) on every call. Cache by
+// string contents, dropped whenever the resource cache generation changes.
+static void* GfxCachedDirectByName(const char* name) {
+    static std::unordered_map<std::string, void*, GfxStrHash, GfxStrEq> sMap;
+    static uint32_t sGen = 0xFFFFFFFFu;
+    const uint32_t gen = ::Ship::gResourceCacheGeneration.load(std::memory_order_relaxed);
+    if (sGen != gen) {
+        sMap.clear();
+        sGen = gen;
+    }
+    auto it = sMap.find(std::string_view(name));
+    if (it != sMap.end()) {
+        return it->second;
+    }
+    void* p = Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(name);
+    if (p != nullptr) {
+        sMap.emplace(std::string(name), p);
+    }
+    return p;
+}
+
+static void* GfxCachedDirectByHash(uint64_t hash) {
+    return GfxCachedRawByHash(hash);
+}
+
 bool gfx_dl_otr_filepath_handler_custom(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     char* fileName = (char*)cmd->words.w1;
     F3DGfx* nDL =
-        (F3DGfx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer((const char*)fileName);
+        (F3DGfx*)GfxCachedDirectByName((const char*)fileName);
 
     if (C0(16, 1) == 0 && nDL != nullptr) {
         g_exec_stack.call(*cmd0, nDL);
@@ -3846,7 +3892,7 @@ bool gfx_branch_z_otr_handler_f3dex2(F3DGfx** cmd0) {
         (gfx->mRsp->extra_geometry_mode & G_EX_ALWAYS_EXECUTE_BRANCH) != 0) {
         uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
-        F3DGfx* gfx = (F3DGfx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
+        F3DGfx* gfx = (F3DGfx*)GfxCachedDirectByHash(hash);
 
         if (gfx != 0) {
             (*cmd0) = gfx;
