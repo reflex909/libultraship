@@ -131,18 +131,33 @@ void Ship::Switch::GetDisplaySize(int* width, int* height) {
     }
 }
 
+static void SetClock(PcvModule module, PcvModuleId id, unsigned hz) {
+    if (hosversionBefore(8, 0, 0)) {
+        pcvSetClockRate(module, hz);
+    } else {
+        ClkrstSession session = { 0 };
+        if (R_SUCCEEDED(clkrstOpenSession(&session, id, 3))) {
+            clkrstSetClockRate(&session, hz);
+            clkrstCloseSession(&session);
+        }
+    }
+}
+
+static unsigned DefaultRamHz() {
+    return appletGetOperationMode() == AppletOperationMode_Console ? 1600000000 : 1331200000;
+}
+
+static void SetClocks(unsigned cpuHz, unsigned ramHz) {
+    SetClock(PcvModule_CpuBus, PcvModuleId_CpuBus, cpuHz);
+    SetClock(PcvModule_EMC, PcvModuleId_EMC, ramHz);
+}
+
 void Ship::Switch::ApplyOverclock(void) {
     SwitchProfiles perfMode = (SwitchProfiles)CVarGetInteger("gSwitchPerfMode", (int)Ship::STOCK);
 
     if (perfMode >= 0 && perfMode <= Ship::POWERSAVINGM3) {
-        if (hosversionBefore(8, 0, 0)) {
-            pcvSetClockRate(PcvModule_CpuBus, SWITCH_CPU_SPEEDS_VALUES[perfMode]);
-        } else {
-            ClkrstSession session = { 0 };
-            clkrstOpenSession(&session, PcvModuleId_CpuBus, 3);
-            clkrstSetClockRate(&session, SWITCH_CPU_SPEEDS_VALUES[perfMode]);
-            clkrstCloseSession(&session);
-        }
+        SetClocks(SWITCH_CPU_SPEEDS_VALUES[perfMode],
+                  perfMode <= Ship::STOCK ? 1600000000 : DefaultRamHz());
     }
 }
 
@@ -177,14 +192,7 @@ static void on_applet_hook(AppletHookType hook, void* param) {
             hasFocus = focus_state == AppletFocusState_InFocus;
 
             if (!hasFocus) {
-                if (hosversionBefore(8, 0, 0)) {
-                    pcvSetClockRate(PcvModule_CpuBus, SWITCH_CPU_SPEEDS_VALUES[Ship::STOCK]);
-                } else {
-                    ClkrstSession session = { 0 };
-                    clkrstOpenSession(&session, PcvModuleId_CpuBus, 3);
-                    clkrstSetClockRate(&session, SWITCH_CPU_SPEEDS_VALUES[Ship::STOCK]);
-                    clkrstCloseSession(&session);
-                }
+                SetClocks(SWITCH_CPU_SPEEDS_VALUES[Ship::STOCK], DefaultRamHz());
             } else {
                 Ship::Switch::ApplyOverclock();
                 // reinitialize audio subsystem to fix audio problems after resuming from sleep
